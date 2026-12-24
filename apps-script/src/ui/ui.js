@@ -13,7 +13,8 @@
     BACKREF_NOT_FOUND: "ไม่พบอุปกรณ์ที่ contact อ้างถึง",
     BACKREF_SHEET_MISSING: "contact อ้างถึง SHEET ที่ไม่มี",
     CONTACT_NOT_LISTED: "contact ไม่อยู่ในตารางใต้ coil",
-    LIST_ZONE: "ตำแหน่งในตารางอุปกรณ์ (BOM) ไม่ตรง",
+    LIST_ZONE: "ตำแหน่งรูป Symbol ใน Part List ไม่ตรง",
+    LIST_CENTRE: "ไม่ตรงจุดกึ่งกลางรูป Symbol ใน Part List",
     LIST_NOT_FOUND: "ไม่พบชื่อในตารางอุปกรณ์ที่อ้างถึง",
     NEAR_ZONE: "ใกล้เส้นแบ่งช่อง ควรดูด้วยตา",
     REF_UNCHECKED: "เลขอ้างอิงที่ยังไม่ได้ตรวจ",
@@ -31,7 +32,7 @@
     { id: "contact", short: "contact → coil", label: "ตำแหน่ง coil ที่ contact อ้างถึง",
       codes: ["BACKREF_ZONE", "BACKREF_NOT_FOUND", "BACKREF_SHEET_MISSING", "CONTACT_NOT_LISTED", "LIST_ZONE", "LIST_NOT_FOUND"] },
     { id: "eye", short: "ควรดูด้วยตา", label: "จุดที่ควรดูด้วยตา",
-      codes: ["NEAR_ZONE", "REF_UNCHECKED", "PAGE_UNCHECKED"] },
+      codes: ["NEAR_ZONE", "LIST_CENTRE", "REF_UNCHECKED", "PAGE_UNCHECKED"] },
     { id: "bom", short: "BOM", label: "Bill of Material",
       codes: ["BOM_NOT_ON_SHEET", "BOM_NOT_FOUND", "BOM_SHEET_MISSING", "BOM_SHEET_UNUSED", "BOM_SYMBOL_MISMATCH", "NOT_IN_BOM"] },
   ];

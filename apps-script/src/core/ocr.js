@@ -106,6 +106,21 @@
     return read(slash.concat(SC.buildAtoms(at.strokes.filter((_, i) => i !== k), 1e9, 0.02 * at.h, false)));
   }
 
+  /** A rectangle with a diagonal is the mark of a time relay's coil, not a letter N. */
+  function crossedBox(at) {
+    let sides = false, diagonal = false;
+    for (const s of at.strokes) {
+      const p = s.pts;
+      for (let k = 0; k + 1 < p.length; k++) {
+        const dx = Math.abs(p[k][0] - p[k + 1][0]), dy = Math.abs(p[k][1] - p[k + 1][1]);
+        if (dx > 0.8 * at.w && dy > 0.8 * at.h) diagonal = true;
+      }
+      if (p.length >= 5 && [0, 1, 2, 3].every((k) => Math.min(Math.abs(p[k][0] - p[k + 1][0]), Math.abs(p[k][1] - p[k + 1][1])) < 0.03) &&
+        Math.hypot(p[0][0] - p[4][0], p[0][1] - p[4][1]) < 0.05) sides = true;
+    }
+    return sides && diagonal;
+  }
+
   /** Glyphs of the page, and the shapes that look a bit more like drawing than text (rescue). */
   function classifyPage(strokes, lib, rescue = []) {
     const glyphs = [];
@@ -114,7 +129,7 @@
         glyphs.push({ atom: at, ch: ".", rot: 0, score: 1, x0: at.x0, y0: at.y0, x1: at.x1, y1: at.y1 });
         continue;
       }
-      if (Math.max(at.w, at.h) > MAX_GLYPH || at.strokes.length > 25) continue;
+      if (Math.max(at.w, at.h) > MAX_GLYPH || at.strokes.length > 25 || crossedBox(at)) continue;
       const r = classifyAtom(at, lib, MIN_SCORE);
       const parts = r.ch === null || r.score < MIN_SCORE ? splitTouching(at, lib) : null;
       if (parts) { glyphs.push(...parts); continue; }
@@ -355,6 +370,18 @@
         u0 = Math.min(u0, gu0); u1 = Math.max(u1, gu1);
       }
     }
+    // a character found this way may close the gap to the rest of its word ("-K" U "1")
+    for (const l of lines) {
+      for (const o of lines) {
+        if (o === l || !o.members.length || !l.members.length || Math.abs(o.H - l.H) > 0.12 * l.H) continue;
+        const box = (m) => m.reduce((b, i) => [Math.min(b[0], fb[i][0]), Math.min(b[1], fb[i][1]), Math.max(b[2], fb[i][2]), Math.max(b[3], fb[i][3])], [Infinity, Infinity, -Infinity, -Infinity]);
+        if (!l.members.some((i) => glyphs[i].used)) break;
+        const a = box(l.members), b = box(o.members);
+        const gap = Math.max(b[0] - a[2], a[0] - b[2]);
+        if (gap < 0.55 * l.H && gap > -0.2 * l.H && Math.abs(a[3] - b[3]) < 0.12 * l.H) { l.members.push(...o.members); o.members = []; }
+      }
+    }
+    for (let k = lines.length - 1; k >= 0; k--) if (!lines[k].members.length) lines.splice(k, 1);
   }
 
   function readPage(strokes, lib) {

@@ -141,6 +141,10 @@ export class Sheet {
     const row = ROWS.indexOf(z[0]), col = parseInt(z.slice(1), 10);
     return { x0: COL0 + COLW * (col - 1), y0: ROW0 + ROWH * row, x1: COL0 + COLW * col, y1: ROW0 + ROWH * (row + 1) };
   }
+  /** The zone of a point, "C5". */
+  static zoneAt(x, y) {
+    return ROWS[Math.floor((y - ROW0) / ROWH)] + (Math.floor((x - COL0) / COLW) + 1);
+  }
   /** A point in a zone: fx, fy in 0..1 across it (0.5 = centre). */
   static at(z, fx = 0.5, fy = 0.5) {
     const b = Sheet.zone(z);

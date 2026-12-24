@@ -10,7 +10,7 @@
     "LOWER", "STOP", "START", "OPEN", "CLOSE", "TRIP", "ALARM", "SPARE", "GND", "PE"]);
   const RATING = /^\d+(?:\.\d+)?(?:A|KA|MA|V|KV|VA|KVA|W|KW)\.?$/; // "32A.", "6A", "24V"
   // ("0N", "0FF" are switch positions read with a zero, not terminals)
-  const TERM = /^(?!0[A-Z])(?:[0-9]{1,3}[A-Z]?|[A-Z][0-9]{1,2}|[0-9]{1,2}\.[0-9]{1,3})$/;
+  const TERM = /^(?!0[A-Z])(?:[A-Z][0-9]{1,2}\.[0-9]{1,3}|[0-9]{1,3}[A-Z]?|[A-Z][0-9]{1,2}|[0-9]{1,2}\.[0-9]{1,3})$/;
 
   const compact = (s) => s.replace(/ /g, "");
   const isAlnum = (c) => /[\p{L}\p{N}]/u.test(c);
@@ -353,6 +353,9 @@
     // device numbers alone on their line: "-47", "-86", "-51-2" (ANSI relays)
     const num = /^-(\d{2,3}(?:-\d{1,2})?)(?=\/|$)/.exec(t);
     if (num) out.push(num[1]);
+    // two device numbers and a letter group: "-7-24LR"
+    const pair = /^-(\d{1,2}-\d{1,2}[A-Z]{1,3})(?=\/|$)/.exec(t);
+    if (pair) out.push(pair[1]);
     return out;
   }
 
@@ -428,15 +431,51 @@
     const out = [];
     for (const s of strokes) {
       const p = s.pts;
+      if (p.length === 6 || p.length === 7) {
+        // an outline drawn round with its last side left open or drawn past its start
+        const at = (x, y) => p.some((q) => Math.abs(q[0] - x) < 0.05 && Math.abs(q[1] - y) < 0.05);
+        if (s.x1 - s.x0 > 4 && s.y1 - s.y0 > 4 && s.x1 - s.x0 < 300 && s.y1 - s.y0 < 200 &&
+          at(s.x0, s.y0) && at(s.x1, s.y0) && at(s.x0, s.y1) && at(s.x1, s.y1) &&
+          p.every((q, k) => !k || Math.abs(q[0] - p[k - 1][0]) < 0.05 || Math.abs(q[1] - p[k - 1][1]) < 0.05)) out.push([s.x0, s.y0, s.x1, s.y1].map(r1));
+        continue;
+      }
       if (p.length !== 5 && p.length !== 4) continue;
       if (p.length === 5 && (Math.abs(p[0][0] - p[4][0]) > 0.05 || Math.abs(p[0][1] - p[4][1]) > 0.05)) continue;
       const xs = [...new Set(p.map((q) => r1(q[0])))].sort((a, b) => a - b);
       const ys = [...new Set(p.map((q) => r1(q[1])))].sort((a, b) => a - b);
       if (xs.length !== 2 || ys.length !== 2) continue;
       const wd = xs[1] - xs[0], ht = ys[1] - ys[0];
-      if (wd > 1.5 && wd < 300 && ht > 1.5 && ht < 200) out.push([xs[0], ys[0], xs[1], ys[1]]);
+      if (wd > 1.5 && wd < 420 && ht > 1.5 && ht < 200) out.push([xs[0], ys[0], xs[1], ys[1]]);
     }
-    return mergeTouching(out);
+    return mergeTouching(out.concat(segmentBoxes(strokes)));
+  }
+
+  /** Rectangles put together from single lines and corners (the two coils of a latching relay). */
+  function segmentBoxes(strokes) {
+    const flat = new Map(), upright = new Set();
+    for (const s of strokes) {
+      const p = s.pts;
+      if (p.length < 2 || p.length > 4) continue;
+      for (let k = 0; k + 1 < p.length; k++) {
+        const x0 = r1(Math.min(p[k][0], p[k + 1][0])), x1 = r1(Math.max(p[k][0], p[k + 1][0]));
+        const y0 = r1(Math.min(p[k][1], p[k + 1][1])), y1 = r1(Math.max(p[k][1], p[k + 1][1]));
+        if (y1 - y0 < 0.11 && x1 - x0 > 8 && x1 - x0 < 200) {
+          const key = `${x0}|${x1}`;
+          if (!flat.has(key)) flat.set(key, { x0, x1, ys: [] });
+          flat.get(key).ys.push(y0);
+        } else if (x1 - x0 < 0.11 && y1 - y0 > 5 && y1 - y0 < 60) upright.add(`${x0}|${y0}|${y1}`);
+      }
+    }
+    const out = [];
+    for (const { x0, x1, ys } of flat.values()) {
+      if (ys.length < 2) continue;
+      ys.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < ys.length; k++) {
+        const a = ys[k], b = ys[k + 1];
+        if (upright.has(`${x0}|${a}|${b}`) && upright.has(`${x1}|${a}|${b}`)) out.push([x0, a, x1, b]);
+      }
+    }
+    return out;
   }
 
   function mergeTouching(bx, tol = 0.6) {
@@ -463,12 +502,15 @@
 
   function attachedBoxes(ln, bx) {
     const H = ln.height;
+    // the outline of a protection relay may run over half the sheet: long, but not high
+    const holds = (b) => b[0] <= ln.x0 && ln.x1 <= b[2] && b[1] <= ln.y0 && ln.y1 <= b[3];
+    const wide = bx.filter((b) => holds(b) && b[3] - b[1] < 10 * H && b[2] - b[0] < 70 * H).sort((a, b) => (a[2] - a[0]) * (a[3] - a[1]) - (b[2] - b[0]) * (b[3] - b[1]))[0];
     return bx.filter((b) => {
       if (b[2] - b[0] < 2 * H && b[3] - b[1] < 2 * H) return false;
       const below = b[1] - ln.y1 > -0.5 * H && b[1] - ln.y1 < 2.5 * H && b[0] - H < ln.cx && ln.cx < b[2] + H;
       const inside = b[0] <= ln.x0 && ln.x1 <= b[2] && b[1] <= ln.y0 && ln.y1 <= b[3] && b[2] - b[0] < 40 * H;
       const beside = Math.abs((b[1] + b[3]) / 2 - ln.cy) < 1.5 * H + (b[3] - b[1]) / 2 && b[0] - ln.x1 >= 0 && b[0] - ln.x1 < 2 * H;
-      return below || inside || beside;
+      return below || inside || beside || b === wide;
     });
   }
 
@@ -663,9 +705,13 @@
       if (ln === r || ln.rot !== 0) continue;
       const box = Math.abs(ln.cy - r.cy) < 1.5 * H && ln.x0 > r.x1 &&
         bx.find((b) => b[0] <= ln.x0 && ln.x1 <= b[2] && b[1] <= ln.y0 && ln.y1 <= b[3] && b[0] - r.x1 > -0.3 * H && b[0] - r.x1 < 2 * H && b[3] - b[1] < 8 * H);
-      const rating = !box && r.y0 - ln.y1 > -0.5 * H && r.y0 - ln.y1 < 1.6 * H && r.x0 - ln.x1 < 3 * H && r.x0 > ln.x0 &&
+      // both written inside the outline of the device ("-90 / TAPCON 230 / /57.E7")
+      const both = !box && r.y0 > ln.y1 - 0.5 * H && r.y0 - ln.y1 < 6 * H && Math.abs(r.cx - ln.cx) < 8 * H &&
+        bx.find((b) => [ln, r].every((l) => b[0] <= l.x0 && l.x1 <= b[2] && b[1] <= l.y0 && l.y1 <= b[3]) &&
+          !tagLines.some(([, o]) => o !== ln && b[0] <= o.x0 && o.x1 <= b[2] && b[1] <= o.y0 && o.y1 <= b[3]));
+      const rating = !box && !both && r.y0 - ln.y1 > -0.5 * H && r.y0 - ln.y1 < 1.6 * H && r.x0 - ln.x1 < 3 * H && r.x0 > ln.x0 &&
         lines.find((m) => m.rot === 0 && isRating(m.text) && Math.abs(m.cy - r.cy) < 0.6 * H && m.x1 <= r.x0 && r.x0 - m.x1 < 3 * H && overlap(m.x0, m.x1, ln.x0, ln.x1) > 0);
-      if (!box && !rating) continue;
+      if (!box && !both && !rating) continue;
       const d = Math.abs(ln.cx - r.cx) + Math.abs(ln.cy - r.cy);
       if (!best || d < best[0]) best = [d, tag, ln];
     }
@@ -677,17 +723,16 @@
    * contact?  The terminals of a row are digits as tall as the reference; a wire or a dash
    * of a frame that reads as "1" somewhere on the line does not make it one.
    */
-  function isTableRow(x, tagLn, lines) {
+  function isTableRow(x, lines) {
     const terms = rowTerminals(x, lines);
-    if (!terms.length) return false;
-    if (terms.some((t) => !/^1+$/.test(t))) return true;
-    const r = x.line, H = r.height;
-    const bar = lines.find((o) => o !== r && o.rot === 0 && /^1+$/.test(compact(o.text)) && Math.abs(o.cy - r.cy) <= 0.5 * H && o.x1 <= r.x0 + 0.1 * H && r.x0 - o.x1 <= 14 * H);
-    if (!bar) return !/^[|1]+$/.test(compact(r.text).split("/")[0]);
-    // the real terminal 1 has the size of the reference and stands over the same baseline
-    return Math.abs(bar.height - H) < 0.25 * H && Math.abs(bar.y1 - r.y1) < 0.2 * H && r.x0 - bar.x1 < 9 * H && bar.x0 >= tagLn.x0 - 3 * H;
+    // one number alone beside the reference is the number of a wire ("05  /17.F2")
+    return terms.length > 1 && terms.gap < 5 * x.line.height && terms.size > 0.55 * x.line.height && terms.some((t) => !/^1+$/.test(t));
   }
 
+  /** Position of a line in its own reading direction: start, end and height across it. */
+  const along = (ln) => (ln.rot === 1 ? { u0: -ln.y1, u1: -ln.y0, v: ln.cx } : ln.rot === 3 ? { u0: ln.y0, u1: ln.y1, v: -ln.cx } : { u0: ln.x0, u1: ln.x1, v: ln.cy });
+
+  /** Terminal numbers before a reference on its line; `gap`: how far the last one is from it. */
   function rowTerminals(x, lines) {
     const ln = x.line, H = ln.height;
     const prefix = compact(ln.text);
@@ -699,20 +744,27 @@
     const glued = slash > 0 && ln.text[slash - 1] !== " " && ln.glyphs[nonSpace - 1] && ln.glyphs[nonSpace - 1].ch === "|";
     const head = glued ? "" : prefix.slice(0, k);
     let terms = head.match(/[0-9]{1,2}\.[0-9]{1,3}|[0-9]{1,3}[A-Z]?|[A-Z][0-9]{1,2}/g) || [];
-    const cands = [];
+    const none = Object.assign([], { gap: Infinity, size: 0, left: 0 });
+    const cands = [], me = along(ln);
     for (const other of lines) {
-      if (other === ln || other.rot !== ln.rot || ln.rot !== 0) continue;
-      if (Math.abs(other.cy - ln.cy) > 0.5 * H || other.x1 > ln.x0 + 0.1 * H || ln.x0 - other.x1 > 14 * H) continue;
+      if (other === ln || other.rot !== ln.rot) continue;
+      const o = along(other);
+      if (Math.abs(o.v - me.v) > 0.5 * H || o.u1 > me.u0 + 0.1 * H || me.u0 - o.u1 > 14 * H) continue;
       const t = compact(other.text);
-      if (TERM.test(t)) cands.push([other.x0, t, other.x1]);
+      if (TERM.test(t)) cands.push([o.u0, t, me.u0 - o.u1, other.height]);
     }
+    const gap = terms.length ? 0 : Math.min(...cands.map((c) => c[2]));
     // the last terminal stands close to the reference, with the contact symbol at most between
-    if (cands.length && !terms.length && Math.min(...cands.map((c) => ln.x0 - c[2])) > 9 * H) return [];
+    if (gap > 9 * H) return none;
     cands.sort((a, b) => a[0] - b[0]);
+    const size = cands.length ? Math.max(...cands.slice(-2).map((c) => c[3])) : H;
+    const left = cands.length ? cands.slice(-2)[0][0] : me.u0;
     terms = cands.map((c) => c[1]).slice(-2).concat(terms).slice(-2);
+    // a row written sideways beside its breaker ("21 _/_ 22 /22.B5") has both its terminals
+    if (ln.rot !== 0 && (terms.length < 2 || gap > 3 * H)) return none;
     // "32A /60.C4" is the rating of the device beside its reference, "H15 /59.D4" a wire
     // number: a table row has at least one plain terminal number
-    return terms.some((t) => /^\d/.test(t) && !RATING.test(t)) ? terms : [];
+    return terms.some((t) => /^\d|\./.test(t) && !RATING.test(t)) ? Object.assign(terms, { gap, size, left }) : none;
   }
 
   function groupRows(rows) {
@@ -722,7 +774,9 @@
       const ln = r.xref.line, H = ln.height;
       const t = tables.find((tb) => {
         const last = tb[tb.length - 1].xref.line;
-        return Math.abs(last.x1 - ln.x1) < 3 * H && ln.cy - last.cy > 0 && ln.cy - last.cy < 2.5 * H;
+        const dy = ln.cy - last.cy;
+        // rows between them may have no reference ("13R _/_ " unused contacts)
+        return dy > 0 && ((Math.abs(last.x1 - ln.x1) < 3 * H && dy < 2.5 * H) || (Math.abs(last.x0 - ln.x0) < 0.7 * H && dy < 12 * H));
       });
       if (t) t.push(r); else tables.push([r]);
     }
@@ -754,14 +808,14 @@
     // contact labels: tag with a back-reference right below (or beside) it; a few labels
     // leave out the dash ("51-1" over "/15.E2"), those count only right above a reference
     const tagged = new Set(tagLines.map(([, ln]) => ln));
-    const bare = lines.filter((ln) => !tagged.has(ln) && ln.rot === 0 && /^\d{2,3}-\d{1,2}$/.test(compact(ln.text)))
-      .map((ln) => [compact(ln.text), ln, true]);
+    const bare = lines.filter((ln) => !tagged.has(ln) && ln.rot === 0 && /^(?:\d{2,3}-\d{1,2}|[A-Z]{1,3}\d{1,3}[A-Z]?)$/.test(compact(ln.text)))
+      .map((ln) => [compact(ln.text), ln]);
     const backrefOf = new Map();
     for (const x of xs) {
       const H = x.line.height;
       let best = null;
-      for (const [tag, ln, isBare] of tagLines.concat(bare)) {
-        if (ln === x.line) continue;
+      const under = ([tag, ln], isBare) => {
+        if (ln === x.line) return;
         const below = ln.rot === 0 && x.line.y0 - ln.y1 >= 0 && x.line.y0 - ln.y1 < (isBare ? 1.2 : 1.6) * H &&
           overlap(ln.x0, ln.x1, x.line.x0, x.line.x1) > (isBare ? 0.5 * (ln.x1 - ln.x0) : -0.5 * H);
         const vert = !isBare && ln.rot !== 0 && ln.rot === x.line.rot && Math.abs(ln.cx - x.line.cx) < 2.5 * H && overlap(ln.y0, ln.y1, x.line.y0, x.line.y1) > -H;
@@ -769,7 +823,9 @@
           const d = Math.abs(x.line.cy - ln.cy) + Math.abs(x.line.cx - ln.cx) * 0.2;
           if (!best || d < best[0]) best = [d, tag, ln];
         }
-      }
+      };
+      for (const t of tagLines) under(t, false);
+      if (!best) for (const t of bare) under(t, true);
       if (!best && x.line.rot === 0) {
         // the device rating may stand between the name and its reference:
         //   -QL1
@@ -786,7 +842,7 @@
         }
       }
       if (!best && x.line.rot === 0) best = besideLabel(x, tagLines, lines, bx);
-      if (best && !isTableRow(x, best[2], lines)) backrefOf.set(x, [best[1], best[2]]);
+      if (best && !isTableRow(x, lines)) backrefOf.set(x, [best[1], best[2]]);
     }
 
     const slanted = geometry.filter((st) => st.pts.length === 2 && st.x1 - st.x0 > 0.12 * st.size && st.y1 - st.y0 > 0.12 * st.size);
@@ -794,6 +850,7 @@
     for (const x of xs) {
       if (!backrefOf.has(x)) continue;
       const [tag, ln] = backrefOf.get(x);
+      if (/^X\d+$/.test(tag)) continue; // a terminal strip has no contacts
       const [middle, box] = contactAnchor(ln, x.line, geometry);
       // blades away from the symbol the label stands at belong to a neighbour
       const near = (p) => p[0] > box[0] - ln.height && p[0] < box[2] + ln.height;
@@ -810,7 +867,7 @@
         for (const t of terms) for (const k of info.grid.zones([t.x0, t.y0, t.x1, t.y1])) zones.add(k);
         // ... or by the zone of its label (contacts drawn sideways carry the label above them)
         for (const k of info.grid.zones([ln.x0, ln.y0, ln.x1, ln.y1])) zones.add(k);
-        info.contacts.push({ tag, page: info.index, line: ln, backref: x, anchor, zone: z, terminals: terms.map((t) => compact(t.text)), zones, points: points.length ? points : [anchor] });
+        info.contacts.push({ tag, page: info.index, line: ln, backref: x, anchor, zone: z, terminals: terms.map((t) => compact(t.text)), zones, points: points.length ? points : [anchor], bare: !tagged.has(ln) && /^[A-Z]/.test(tag) });
       }
     }
 
@@ -821,19 +878,21 @@
       new Set(st.pts.slice(0, -1).map((p) => `${r1(p[0])},${r1(p[1])}`)).size === 3);
     const isArrowRef = (x) => {
       const ln = x.line, H = ln.height;
+      if (ln.rot !== 0) return arrows.some((a) => a.x0 < ln.cx && a.x1 > ln.cx && Math.max(a.y0 - ln.y1, ln.y0 - a.y1) > -0.3 * H && Math.max(a.y0 - ln.y1, ln.y0 - a.y1) < 1.5 * H);
       return arrows.some((a) => a.y0 < ln.cy && a.y1 > ln.cy && ((a.x1 <= ln.x0 + 0.3 * H && ln.x0 - a.x1 < 1.5 * H) || (a.x0 >= ln.x1 - 0.3 * H && a.x0 - ln.x1 < 1.5 * H)));
     };
     const rows = [];
     for (const x of xs) {
-      if (backrefOf.has(x) || (x.line.rot === 0 && isArrowRef(x))) continue;
+      if (backrefOf.has(x) || isArrowRef(x)) continue;
       const terms = rowTerminals(x, lines);
-      if (terms.length) rows.push({ terminals: terms, xref: x });
+      if (terms.length) rows.push({ terminals: [...terms], xref: x, left: terms.left });
     }
     // cross-references that are neither a contact's back-reference nor a table row
     // (wire continuations, notes, or text the reader could not place)
     info.looseXrefs = xs.filter((x) => !backrefOf.has(x) && !rows.some((r) => r.xref === x));
     for (const x of info.looseXrefs) x.arrow = isArrowRef(x);
-    info.link = { tables: groupRows(rows), boxes: bx, tagLines, blades };
+    const sideways = rows.filter((r) => r.xref.line.rot !== 0);
+    info.link = { tables: groupRows(rows.filter((r) => r.xref.line.rot === 0)).concat(sideways.map((r) => [r])), boxes: bx, tagLines, blades };
   }
 
   /**
@@ -844,10 +903,26 @@
    * `isList(page, sheet)` says whether a sheet of the page's series is an equipment list.
    */
   function linkPages(pages, isList) {
+    // a name written without its dash ("KR9" over "/26.E2") counts when the set also shows
+    // it with the dash, on a sheet or in an equipment list; a wire number never is
+    const known = new Set();
+    for (const p of pages) for (const names of [p.tags, p.names]) for (const n of names.keys()) known.add(`${p.series}|${n}`);
     for (const info of pages) {
       if (!info.link) continue;
       const { tables, boxes: bx, tagLines, blades } = info.link;
       info.link = null;
+      for (const c of info.contacts.filter((k) => k.bare)) {
+        if (!known.has(`${info.series}|${c.tag}`)) {
+          c.backref.arrow = false;
+          info.looseXrefs.push(c.backref);
+          info.contacts.splice(info.contacts.indexOf(c), 1);
+          continue;
+        }
+        tagLines.push([c.tag, c.line]);
+        if (!info.tags.has(c.tag)) info.tags.set(c.tag, []);
+        info.tags.get(c.tag).push(c.line);
+        for (const b of deviceBoxes(c.line, bx, tagLines)) if (!c.line.boxes.includes(b)) c.line.boxes.push(b);
+      }
       info.devices = info.contacts.filter((c) => isList(info, c.backref.sheet));
       info.contacts = info.contacts.filter((c) => !info.devices.includes(c));
       const usedTags = new Set(info.contacts.map((c) => c.line));
@@ -866,6 +941,11 @@
    *  with its poles side by side) by either half. */
   function boxPoints(b, zoneWidth) {
     const w = b[2] - b[0], h = b[3] - b[1], cy = (b[1] + b[3]) / 2;
+    // an outline over several zones (a protection relay) is in all of them
+    if (w > zoneWidth) {
+      const n = Math.ceil((2 * w) / zoneWidth);
+      return Array.from({ length: n + 1 }, (_, k) => [b[0] + (0.03 + (0.94 * k) / n) * w, cy, b]);
+    }
     const at = w > 2.6 * h || w > 0.35 * zoneWidth ? [0.5, 0.2, 0.8] : [0.5];
     return at.map((f) => [b[0] + f * w, cy, b]);
   }
@@ -878,12 +958,31 @@
     const H = table[0].xref.line.height;
     const tcx = (tx0 + tx1) / 2;
     let best = null;
+    const side = table[0].xref.line.rot !== 0;
+    const left = Math.min(...table.map((r) => r.left));
     for (const [tag, ln] of coilTags) {
+      if (side) {
+        // written sideways beside its breaker: the nearest device at that height
+        if (ln.y1 < ty0 - 6 * H || ln.y0 > ty1 + 8 * H || Math.abs(ln.cx - tcx) > 200) continue;
+        // the row starts at its first terminal, before the reference
+        const from = table[0].xref.line.rot === 1 ? -left : ty1, to = table[0].xref.line.rot === 3 ? left : ty0;
+        for (const b of ln.boxes) {
+          const gap = Math.max(b[0] - tx1, tx0 - b[2], 0) + 2 * Math.max(b[1] - Math.max(from, ty1), Math.min(to, ty0) - b[3], 0);
+          if (gap < 6 * ln.height && (!best || gap < best[0])) best = [gap, tag, ln];
+        }
+        continue;
+      }
       const [[ax], box, hasBox] = coilAnchor(ln, bx);
       const top = Math.min(box[1], ln.y0), bottom = Math.max(box[3], ln.y1);
       // the table sits under its coil, or occasionally right above it
       let dv;
-      if (ln.cy <= ty0 && ty0 - ln.cy <= 45 * H) dv = 0.15 * Math.max(0, ty0 - bottom);
+      // ... or beside it, at its height
+      const beside = left - box[2];
+      if (hasBox && beside > -0.5 * H && beside < 4 * ln.height && ty0 < box[3] && ty1 > box[1]) {
+        if (!best || 0.5 * beside < best[0]) best = [0.5 * beside, tag, ln];
+        continue;
+      }
+      if (ln.cy <= ty0 && ty0 - ln.cy <= Math.max(45 * H, 180)) dv = 0.15 * Math.max(0, ty0 - bottom);
       else if (ln.cy > ty1 && top - ty1 >= -0.5 * H && top - ty1 < 4 * H) dv = 10 + 0.5 * Math.max(0, top - ty1);
       else continue;
       // distance from the table centre to the coil box; a tag without a coil box is a poor match
@@ -1048,24 +1147,19 @@
     return [...new Set(out)];
   }
 
-  /**
-   * The rules between the rows of an equipment list, as y positions.  Row rules run across
-   * the whole table; the rules inside a row (over its "SHEET 12/G6" lines) are long too but
-   * start further right.  So: long rules grouped by where they start, and the group of the
-   * longest ones is taken.
-   */
-  function tableRules(strokes, w, h) {
-    // a rule may be drawn in pieces (cell by cell) or as part of a polyline: join the
-    // horizontal pieces that continue each other
+  /** Horizontal lines of a page, pieces that continue each other joined: {x0, x1, y0, y1}. */
+  function horizontalRules(strokes, h, min) {
     const byY = new Map();
     for (const st of strokes) {
       const p = st.pts;
       for (let k = 0; k + 1 < p.length; k++) {
-        if (Math.abs(p[k][1] - p[k + 1][1]) > 0.1 || Math.abs(p[k][0] - p[k + 1][0]) < 5) continue;
-        if (p[k][1] < 0.05 * h || p[k][1] > 0.88 * h) continue; // sheet frame and title block
-        const key = Math.round(p[k][1] * 4);
+        // a rule that someone moved by one end runs a little askew
+        const dx = Math.abs(p[k][0] - p[k + 1][0]), y = (p[k][1] + p[k + 1][1]) / 2;
+        if (Math.abs(p[k][1] - p[k + 1][1]) > Math.max(0.1, 0.012 * dx) || dx < 5) continue;
+        if (y < 0.025 * h || y > 0.86 * h) continue; // sheet frame and title block
+        const key = Math.round(y * 4);
         if (!byY.has(key)) byY.set(key, []);
-        byY.get(key).push([Math.min(p[k][0], p[k + 1][0]), Math.max(p[k][0], p[k + 1][0]), p[k][1]]);
+        byY.get(key).push([Math.min(p[k][0], p[k + 1][0]), Math.max(p[k][0], p[k + 1][0]), y]);
       }
     }
     const long = [];
@@ -1074,10 +1168,90 @@
       let cur = null;
       for (const [x0, x1, y] of segs.concat([[Infinity, Infinity, 0]])) {
         if (cur && x0 <= cur.x1 + 0.6) { cur.x1 = Math.max(cur.x1, x1); continue; }
-        if (cur && cur.x1 - cur.x0 > 0.3 * w) long.push(cur);
+        if (cur && cur.x1 - cur.x0 > min) long.push(cur);
         cur = { x0, x1, y0: y, y1: y };
       }
     }
+    return long;
+  }
+
+  /**
+   * The items of an equipment list.  Each item is a block between two rules across the
+   * table: the symbol of the device on top, under it one row per device of that kind
+   * ("-K1  SHEET 21/F2 26/C9").  A reference to the list names the zone of the symbol, so
+   * the frame around its drawing is what counts, not the row the name stands in.
+   * Returns [{top, bottom, box}], box = [x0, y0, x1, y1] around the symbol.
+   */
+  function listItems(strokes, lines, hrules, w, h) {
+    const rules = horizontalRules(strokes, h, 0.2 * w);
+    const upright = [];
+    for (const st of strokes) for (let k = 0; k + 1 < st.pts.length; k++) {
+      const [ax, ay] = st.pts[k], [bx, by] = st.pts[k + 1];
+      if (Math.abs(ax - bx) < 0.1 && Math.abs(ay - by) > 8) upright.push([ax, Math.min(ay, by), Math.max(ay, by)]);
+    }
+    const out = [];
+    for (let i = 0; i + 1 < hrules.length; i++) {
+      const top = hrules[i], bottom = hrules[i + 1];
+      let names = lines.filter((ln) => ln.rot === 0 && ln.cy > top && ln.cy < bottom && listNames(ln.text).length);
+      if (!names.length) continue;
+      // the column of names; the symbol may have its name written in it too
+      const column = Math.min(...names.map((ln) => ln.cx));
+      names = names.filter((ln) => ln.cx < column + 30);
+      const nameTop = Math.min(...names.map((ln) => ln.y0)), nameRight = median(names.map((ln) => ln.x1)), nameLeft = median(names.map((ln) => ln.x0));
+      // the rule over the first name closes the symbol's cell
+      const over = rules.filter((r) => r.y0 > top + 2 && r.y0 <= nameTop + 1 && r.x0 < nameLeft + 2 && r.x1 > nameRight);
+      const low = over.length ? Math.max(...over.map((r) => r.y0)) : nameTop - 1;
+      if (low - top < 8) continue;
+      // columns: the upright rules that run through the whole cell
+      const xs = [...new Set(upright.filter(([, a, b]) => a < top + 4 && b > low - 4).map(([x]) => r1(x)))].sort((a, b) => a - b);
+      // the symbol's column is the widest one right of the names
+      let x0 = 0, x1 = 0;
+      const right = xs.filter((x) => x > nameRight);
+      for (let k = 0; k + 1 < right.length; k++) if (right[k + 1] - right[k] > x1 - x0) { x0 = right[k]; x1 = right[k + 1]; }
+      if (!x1) continue;
+      let box = null;
+      for (const st of strokes) {
+        if (st.x0 < x0 + 0.5 || st.x1 > x1 - 0.5 || st.y0 < top + 0.5 || st.y1 > low - 0.5) continue;
+        if (!box) box = [st.x0, st.y0, st.x1, st.y1];
+        else { box[0] = Math.min(box[0], st.x0); box[1] = Math.min(box[1], st.y0); box[2] = Math.max(box[2], st.x1); box[3] = Math.max(box[3], st.y1); }
+      }
+      if (box) out.push({ top, bottom, box });
+    }
+    return out;
+  }
+
+  /** The names an equipment list shows, each with the lines it stands in. */
+  function namesOf(lines) {
+    const names = new Map();
+    for (const ln of lines) {
+      if (ln.rot !== 0) continue;
+      // "-LT1,-" and "LT2" are one entry that was read in two pieces
+      let text = ln.text.trim();
+      const next = /[-,]$/.test(text) && lines.find((o) => o !== ln && o.rot === 0 && Math.abs(o.cy - ln.cy) < 0.6 * ln.height && o.x0 > ln.x1 - ln.height && o.x0 - ln.x1 < 1.5 * ln.height);
+      if (next) text += next.text;
+      for (const n of listNames(text)) {
+        if (!names.has(n)) names.set(n, []);
+        names.get(n).push(ln);
+      }
+    }
+    return names;
+  }
+
+  /** Device names of a list row: "-K1", "-LT1,-LT2", "-LR1-LR16". */
+  function listNames(text) {
+    const t = compact(text);
+    return /^-[0-9A-Z]/.test(t) ? parseDesignations(t.replace(/x/g, "X")) : [];
+  }
+
+  /**
+   * The rules between the rows of an equipment list, as y positions.  Row rules run across
+   * the whole table; the rules inside a row (over its "SHEET 12/G6" lines) are long too but
+   * start further right.  So: long rules grouped by where they start, and the group of the
+   * longest ones is taken.
+   */
+  function tableRules(strokes, w, h) {
+    // rules may be drawn in pieces (cell by cell) or as part of a polyline
+    const long = horizontalRules(strokes, h, 0.3 * w);
     const groups = [];
     for (const st of long) {
       let g = groups.find((q) => Math.abs(q.x0 - st.x0) < 3);
@@ -1086,7 +1260,7 @@
     }
     let best = null;
     for (const g of groups) {
-      if (g.list.length < 3) continue;
+      if (g.list.length < 2) continue;
       const lens = g.list.map((st) => st.x1 - st.x0).sort((a, b) => a - b);
       g.len = lens[lens.length >> 1];
       if (!best || g.len > best.len) best = g;
@@ -1121,7 +1295,8 @@
     // ... recognised by its headings, or by the "12/G6" positions it lists
     const positions = lines.filter((ln) => /^\d{1,3}\/[A-L]\d{1,2}$/.test(compact(ln.text))).length;
     const isBom = (realText.includes("DESIGNATION") || texts.includes("DESIGNATION")) && (realText.includes("QTY") || texts.includes("QTY"));
-    const equipmentList = (up.includes("DESTINATION") && (up.includes("POSITION") || up.includes("EQUIPMENT"))) || positions >= (isBom ? 1 : 3);
+    const equipmentList = (up.includes("DESTINATION") && (up.includes("POSITION") || up.includes("EQUIPMENT"))) ||
+      lines.some((ln) => ln.cy > 0.8 * h && /^PARTLIST/.test(compact(ln.text).toUpperCase())) || positions >= (isBom ? 1 : 3);
     const hrules = equipmentList ? tableRules(strokes, w, h) : [];
     let kind;
     if (isBom) kind = "bom";
@@ -1132,8 +1307,12 @@
     if (equipmentList) for (const st of strokes) if (st.size > 0.8 && st.size < 60) drawn.push([(st.x0 + st.x1) / 2, (st.y0 + st.y1) / 2]);
     // ... and the "41/D1" positions in the row of a device
     if (equipmentList) for (const ln of lines) if (/^\d{1,3}\/[A-L]\d{1,2}$/.test(compact(ln.text))) drawn.push([ln.cx, ln.cy]);
+    // the page that explains the drawing symbols has examples of references, not real ones
+    const legend = /POSITIONOFCOIL|LEADWIRENO/.test(up.replace(/[^A-Z]/g, ""));
+    const items = equipmentList ? listItems(strokes, lines, hrules, w, h) : [];
+    const names = equipmentList ? namesOf(lines) : new Map();
     const info = {
-      drawn, index, width: w, height: h, sheet, series, kind, grid, lines, equipmentList, hrules,
+      drawn, items, names, legend, index, width: w, height: h, sheet, series, kind, grid, lines, equipmentList, hrules,
       // our own title block (vendor drawings bound into the set have their own numbering)
       titled: lines.some((ln) => isDwgLabel(ln, h)),
       coils: [], contacts: [], devices: [], link: null, bomRows: [], tags: new Map(), tokens: new Map(), looseXrefs: [], orphanTables: [],

@@ -177,5 +177,56 @@ export function build() {
   s8.contact("K23", "A9", "/07.B6", ["9", "5"], { fx: 0.13 });
   expect("NEAR_ZONE", "-K23", "/08.A8", "/08.A9");
 
-  return { sheets: [t5, t6, s5, s6, s7, s8, s50, s51, c40, c41, c56], expected, zones };
+  // ---- references to the part list by the centre of the symbol's frame (MEA, PP1043A) ----
+  const m = (n) => new Sheet(n, { series: "CD-PPMEA-4S" });
+  const m20 = m(20), m21 = m(21), m59 = m(59);
+  m59.text(500, 62, "DESTINATION", 7); m59.text(820, 62, "POSITION IN SCHEMATIC", 7);
+  for (const x of [80, 495, 600, 1050, 1110]) m59.line([x, 80], [x, 680]);
+  // six items, each with its symbol over two zones and the names of its devices under it
+  const items = [["K1", "K2", "K3"], ["K4"], ["KT1"], ["Q1"], ["LL1-LL3"], ["K5"]].map((names, k) => {
+    const top = 80 + 100 * k;
+    m59.line([80, top], [1110, top]);
+    for (let j = 0; j <= names.length; j++) m59.line([495, top + 96 - 11 * j], [1110, top + 96 - 11 * j]);
+    names.forEach((n, j) => { m59.text(505, top + 87 - 11 * j, `-${n}`, 5.6); m59.text(680, top + 87 - 11 * j, "20/C2", 5.6); });
+    const y = top + 32;
+    m59.rect(690, y - 10, 730, y + 10).dashed(730, y, 890, y).line([850, y - 14], [860, y + 14]).rect(870, y - 12, 890, y + 12);
+    return [790, y];
+  });
+  m59.line([80, 680], [1110, 680]);
+  const centre = (k) => { const g = Sheet.zoneAt(...items[k]); return `/59.${g}`; };
+  const device = (sheet, tag, z, ref, opts = {}) => {
+    sheet.coil(tag, z, opts.rows || [], opts);
+    const [x, y] = Sheet.at(z, opts.fx, opts.fy);
+    sheet.text(x - 22, y + 7, ref, 5.4, { align: "right" });
+  };
+
+  // 24. every relay of a kind names the same place, the middle of the frame, not its row
+  device(m20, "K1", "C2", centre(0), { rows: [["13", "14", "/21.C2"]] });
+  device(m20, "K2", "C4", centre(0));
+  device(m20, "K3", "C6", centre(0));
+  device(m20, "K4", "C8", centre(1));
+  device(m20, "Q1", "F2", centre(3));
+  device(m20, "LL2", "F4", centre(4)); // "-LL1-LL3" share one row
+  // 25. a zone that holds only an end of the symbol, and one beside it
+  { const [x, y] = items[2]; device(m20, "KT1", "F6", `/59.${Sheet.zoneAt(x + 90, y)}`); }
+  expect("LIST_CENTRE", "-KT1", centre(2));
+  { const [x, y] = items[5]; device(m20, "K5", "F8", `/59.${Sheet.zoneAt(x - 250, y)}`); }
+  expect("LIST_ZONE", "-K5", centre(5));
+
+  // 26. a name without its dash, known with the dash elsewhere ("KR9" over "/26.E2")
+  m21.contact("K1", "C2", "/20.C2", ["13", "14"], { dash: false });
+
+  // 27. a contact table written sideways beside its breaker
+  m21.breaker("QL1", "E3", []);
+  { const [x, y] = Sheet.at("E3"); m21.text(x + 52, y + 40, "21", 3.4, { rot: 1 }); m21.text(x + 52, y + 24, "22", 3.4, { rot: 1 }); m21.text(x + 51.5, y + 16, "/20.D9", 4.5, { rot: 1 }); }
+  m20.contact("QL1", "D10", "/21.E3", ["21", "22"]);
+  expect("COIL_TABLE_ZONE", "-QL1", "/20.D9", "/20.D10");
+
+  // 28. the two coils of a latching relay drawn with single lines
+  { const [x, y] = Sheet.at("G5"); const a = x - 40, b = x + 40, t = y - 10, u = y + 10;
+    m21.text(a - 5, y - 4.5, "-LK1", 9, { align: "right" }); m21.line([a, t], [a, u], [b, u]).line([b, t], [a, t]).line([b, u], [b, t]).line([x, u], [x, t]);
+    m21.tableRow(x - 10, y + 46, "4", "3", "/20.D5"); }
+  m20.contact("LK1", "D5", "/21.G5", ["4", "3"]);
+
+  return { sheets: [m20, m21, m59, t5, t6, s5, s6, s7, s8, s50, s51, c40, c41, c56], expected, zones };
 }
