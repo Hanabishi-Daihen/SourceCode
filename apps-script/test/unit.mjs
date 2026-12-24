@@ -84,4 +84,19 @@ assert.ok(r.score > 0.95);
   assert.equal(String(SC._test.xrefs(new SC.TextLine("/06.E10", 0, 0, 0, 30, 5, 5, []))[0]), "/06.E10");
 }
 
+// where a reference may point: zones of 100 x 50, columns 1-3, rows A-C
+{
+  const grid = new SC.Grid([[1, 50], [2, 150], [3, 250]], [["A", 25], ["B", 75], ["C", 125]], [100, 200], [50, 100]);
+  const page = { grid, width: 300, height: 150 };
+  const fit = (row, col, ...points) => SC.fit(page, { row, col }, points);
+  assert.equal(fit("B", 2, [150, 75]), 2);
+  // a coil box across the border belongs to both zones, one that only comes close to its own
+  assert.equal(fit("A", 2, [150, 52, [130, 42, 170, 62]]), 2);
+  assert.equal(fit("A", 2, [150, 53.5, [130, 51, 170, 56]]), 1);
+  // a contact stands where its wire is
+  assert.equal(fit("B", 1, [102, 75]), 2);
+  assert.equal(fit("B", 1, [106, 75]), 1);
+  assert.equal(fit("B", 1, [150, 75]), 0);
+}
+
 console.log("all unit tests passed");

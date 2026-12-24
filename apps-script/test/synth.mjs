@@ -68,6 +68,22 @@ export class Sheet {
   }
 
   line(...pts) { this.strokes.push(pts); return this; }
+  /** Text stored as real text (a TrueType font), baseline at the bottom of the capitals. */
+  real(x, y, str, size = 7.3, { align = "left" } = {}) {
+    const fs = size / 0.74, width = 0.52 * fs * str.length;
+    const x0 = align === "right" ? x - width : align === "center" ? x - width / 2 : x;
+    (this.items = this.items || []).push({ str, width, x: x0, y: y + size, fs });
+    return this;
+  }
+  /** Title block of a client whose sheet field counts the whole contract ("10.11"). */
+  clientTitle(series, number, thisSheet) {
+    const y = H - 72;
+    this.line([20, y], [W - 20, y]);
+    this.real(905, y + 42, "DRAWING NO.:", 5.4).real(962, y + 41, `${series}-${number}`, 6);
+    this.real(1082, y + 27, "THIS SHEET:", 5.4).real(1128, y + 27, thisSheet, 6);
+    this.real(1082, y + 43, "NEXT SHEET:", 5.4).real(1128, y + 43, thisSheet, 6);
+    return this;
+  }
   rect(x0, y0, x1, y1) { return this.line([x0, y0], [x0, y1], [x1, y1], [x1, y0], [x0, y0]); }
   dashed(x0, y0, x1, y1, dash = 6, gap = 3) {
     const L = Math.hypot(x1 - x0, y1 - y0), ux = (x1 - x0) / L, uy = (y1 - y0) / L;
@@ -135,6 +151,7 @@ export class Sheet {
 
   /** One row of a contact table: terminals "a" and "b" (b may be ""), reference text. */
   tableRow(x, y, a, b, ref) {
+    this.lastRow = { x, y };
     if (a) this.text(x, y + 1, a, 3.3, { align: "right" });
     this.line([x + 3, y + 2.8], [x + 9, y + 2.8], [x + 14, y + 0.6]).line([x + 14, y + 2.8], [x + 20, y + 2.8]);
     if (b) this.text(x + 22, y + 1, b, 3.3);
@@ -232,14 +249,15 @@ export class Sheet {
 export function sources(SC, sheets, { grid = 0.001, shift = 0 } = {}) {
   const q = (v) => Math.round((Math.round((v + shift) / grid) * grid) * 1000) / 1000;
   return sheets.map((s, i) => ({
-    index: i, width: W, height: H, textItems: [], viewportTransform: [1, 0, 0, 1, 0, 0],
+    index: i, width: W, height: H, viewportTransform: [1, 0, 0, -1, 0, H],
+    textItems: (s.items || []).map((t) => ({ str: t.str, width: t.width, transform: [t.fs, 0, 0, t.fs, t.x, H - t.y] })),
     strokes: s.strokes.map((pl) => new SC.Stroke(pl.map((p) => [q(p[0]), q(p[1])]))),
   }));
 }
 
 /** The sheets as a PDF (plain stroked paths, like an AutoCAD plot of SHX text). */
 export async function toPdf(sheets) {
-  const { PDFDocument, pushGraphicsState, popGraphicsState, moveTo, lineTo, stroke, setLineWidth } = await import("pdf-lib");
+  const { PDFDocument, StandardFonts, pushGraphicsState, popGraphicsState, moveTo, lineTo, stroke, setLineWidth } = await import("pdf-lib");
   const doc = await PDFDocument.create();
   for (const s of sheets) {
     const page = doc.addPage([W, H]);
@@ -251,6 +269,10 @@ export async function toPdf(sheets) {
     }
     ops.push(popGraphicsState());
     page.pushOperators(...ops);
+    if (s.items) {
+      const font = await doc.embedFont(StandardFonts.Helvetica);
+      for (const t of s.items) page.drawText(t.str, { x: t.x, y: H - t.y, size: t.fs, font });
+    }
   }
   return doc.save();
 }

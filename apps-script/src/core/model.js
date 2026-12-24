@@ -9,7 +9,8 @@
   const NOT_TAGS = new Set(["ON", "OFF", "AUTO", "MAN", "MANUAL", "TEST", "RESET", "LOCAL", "REMOTE", "RAISE",
     "LOWER", "STOP", "START", "OPEN", "CLOSE", "TRIP", "ALARM", "SPARE", "GND", "PE"]);
   const RATING = /^\d+(?:\.\d+)?(?:A|KA|MA|V|KV|VA|KVA|W|KW)\.?$/; // "32A.", "6A", "24V"
-  const TERM = /^(?:[0-9]{1,3}[A-Z]?|[A-Z][0-9]{1,2}|[0-9]{1,2}\.[0-9]{1,3})$/;
+  // ("0N", "0FF" are switch positions read with a zero, not terminals)
+  const TERM = /^(?!0[A-Z])(?:[0-9]{1,3}[A-Z]?|[A-Z][0-9]{1,2}|[0-9]{1,2}\.[0-9]{1,3})$/;
 
   const compact = (s) => s.replace(/ /g, "");
   const isAlnum = (c) => /[\p{L}\p{N}]/u.test(c);
@@ -189,30 +190,60 @@
     return best ? best[1] : null;
   }
 
-  // "DRAWING NO." of the title block; the "NO." is often read as a separate word
-  const isDwgLabel = (ln, h) => ln.rot === 0 && ln.cy > 0.75 * h && /^DRAWING(NO\.?)?$/.test(compact(ln.text));
+  // "DRAWING NO." / "DWG. NO. :" of the title block; the "NO." is often read as a separate word
+  const DWG_LABEL = /^(?:DRAWING|DWG\.?)(?:NO\.?)?:?$/;
+  // drawing numbers look like CD-PP1005B-4S-02; anything else is another field
+  const DWG_NUMBER = /^[A-Z]{1,4}-[A-Z0-9]+(?:-[A-Z0-9]+)*$/;
+  // ... with the number in the same piece of text: "DRAWING NO.: CD-PP0972D-3S-40"
+  const DWG_FIELD = /^(?:DRAWING|DWG\.?)NO\.?:?([A-Z]{1,4}-[A-Z]{1,3}\d*[A-Z0-9]*(?:-[A-Z0-9]+)*-\d{1,3})$/;
+  const isDwgLabel = (ln, h) => ln.rot === 0 && ln.cy > 0.75 * h && (DWG_LABEL.test(compact(ln.text)) || DWG_FIELD.test(compact(ln.text)));
 
+  const splitNumber = (text) => {
+    const m = /^(.+?)-?(\d{1,3})$/.exec(text);
+    return m ? [m[1].replace(/-+$/, ""), parseInt(m[2], 10)] : [text, null];
+  };
+
+  /** [series, number, read from real text?] of the title block. */
   function findDrawingNumber(lines, w, h) {
     const labels = lines.filter((ln) => isDwgLabel(ln, h)).sort((a, b) => b.cy - a.cy);
+    const real = (parts) => parts.every((ln) => !ln.glyphs.length);
     for (const lab of labels) {
+      const field = DWG_FIELD.exec(compact(lab.text));
+      if (field) return [...splitNumber(field[1]), real([lab])];
       const H = lab.height;
       const desc = lines.filter((ln) => compact(ln.text) === "DESCRIPTION" && Math.abs(ln.cy - lab.cy) < H && ln.x0 > lab.x1).map((ln) => ln.x0);
       const right = desc.length ? Math.min(...desc) : lab.x1 + 60 * H;
-      let parts = lines.filter((ln) => ln.rot === 0 && ln.cy - lab.cy > 0 && ln.cy - lab.cy < 3 * H && ln.cx > lab.x0 - 3 * H && ln.cx < right);
+      // the number may come in pieces ("CD-", "PP0961B-", "4S-", "16"); the fields after it
+      // on the same line (revision, next sheet) stand further away
+      const joined = (parts) => {
+        parts.sort((a, b) => a.x0 - b.x0);
+        let k = 1;
+        while (k < parts.length && parts[k].x0 - parts[k - 1].x1 < 2.5 * H) k++;
+        const own = parts.slice(0, k);
+        const text = own.map((ln) => compact(ln.text)).join("");
+        return DWG_NUMBER.test(text) ? [...splitNumber(text), real(own)] : null;
+      };
+      // the number stands on the line of the label ("DRAWING NO.: CD-PP0972D-3S-40") ...
+      const beside = joined(lines.filter((ln) => ln.rot === 0 && Math.abs(ln.cy - lab.cy) < 0.6 * H && ln.x0 > lab.x1 - 0.5 * H && ln.x0 < right));
+      if (beside && beside[1] !== null) return beside;
+      // ... or under it
+      const parts = lines.filter((ln) => ln.rot === 0 && ln.cy - lab.cy > 0 && ln.cy - lab.cy < 4 * H && ln.cx > lab.x0 - 3 * H && ln.cx < right);
       if (!parts.length) continue;
       const row = parts.reduce((a, b) => (b.cy < a.cy ? b : a)).cy;
-      parts = parts.filter((ln) => Math.abs(ln.cy - row) < 0.6 * H).sort((a, b) => a.x0 - b.x0);
-      const text = parts.map((ln) => compact(ln.text)).join("");
-      // drawing numbers look like CD-PP1005B-4S-02; anything else is another field
-      if (!/^[A-Z]{1,4}-[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(text)) continue;
-      const m = /^(.+?)-?(\d{1,3})$/.exec(text);
-      if (!m) return [text, null];
-      return [m[1].replace(/-+$/, ""), parseInt(m[2], 10)];
+      const under = joined(parts.filter((ln) => Math.abs(ln.cy - row) < 0.6 * H));
+      if (under) return under;
+      // a neighbouring field a little higher hides the row of the number: take the number alone
+      const alone = parts.filter((ln) => /^[A-Z]{1,4}-[A-Z]{1,3}\d{3,}[A-Z]?\d*(?:-[A-Z0-9]+)*-\d{1,3}$/.test(compact(ln.text)));
+      if (alone.length === 1) return [...splitNumber(compact(alone[0].text)), real(alone)];
     }
-    return [null, null];
+    return [null, null, false];
   }
 
   // --- real text from pdf.js -----------------------------------------------------
+
+  // Boxes of real text hug the capitals, as the boxes of stroke text do: with the font's
+  // full ascent and descent a name and the reference under it would overlap.
+  const CAP = 0.74;
 
   /** Text the PDF stores as real text (TrueType fonts, vendor drawings) as TextLines. */
   function realTextLines(items, vt) {
@@ -227,7 +258,7 @@
       const o = [t[4], t[5]];
       const along = it.width || 0;
       const corners = [];
-      for (const a of [0, along]) for (const u of [-0.25, 0.85]) {
+      for (const a of [0, along]) for (const u of [-0.02, CAP]) {
         const px = o[0] + dir[0] * a + up[0] * u * fs, py = o[1] + dir[1] * a + up[1] * u * fs;
         corners.push([vt[0] * px + vt[2] * py + vt[4], vt[1] * px + vt[3] * py + vt[5]]);
       }
@@ -258,8 +289,46 @@
     return lines.map((l) => {
       const t = l.text.trim();
       const hgt = l.rot === 0 ? l.box[3] - l.box[1] : l.box[2] - l.box[0];
-      return new SC.TextLine(t, l.rot, l.box[0], l.box[1], l.box[2], l.box[3], 0.7 * hgt, []);
+      return new SC.TextLine(t, l.rot, l.box[0], l.box[1], l.box[2], l.box[3], hgt, []);
     }).filter((l) => l.text);
+  }
+
+  /**
+   * One reference in several pieces: when a zone is corrected by hand, "/47.B1" becomes
+   * "/47." in stroke text, "C" in a TrueType font and "1" in stroke text again.  The pieces
+   * are joined into one line; what stood before the reference stays a line of its own.
+   */
+  function joinSplitRefs(lines, real) {
+    const heads = lines.filter((ln) => ln.rot === 0 && /\/\d{1,3}\.?$/.test(ln.text));
+    for (const hd of heads) {
+      const next = (list, prev, re) => {
+        let best = null;
+        for (const t of list) {
+          if (t.rot !== 0 || t === hd || !re.test(t.text) || t.height > 2.2 * hd.height) continue;
+          const H = Math.max(hd.height, t.height), gap = t.x0 - prev.x1;
+          if (Math.abs(hd.cy - t.cy) < 0.5 * H && gap > -0.6 * H && gap < 0.8 * H && (!best || gap < best.x0 - prev.x1)) best = t;
+        }
+        return best;
+      };
+      const row = next(real, hd, /^[A-L](?:\d{1,2})?(?=\s|$)/);
+      if (!row) continue;
+      const parts = [row];
+      if (/^[A-L](?=\s|$)/.test(row.text)) {
+        const col = next(lines, row, /^\d{1,2}$/) || next(real.filter((t) => t !== row), row, /^\d{1,2}$/);
+        if (!col) continue;
+        parts.push(col);
+      }
+      const k = hd.text.lastIndexOf("/");
+      const x0 = hd.charBox(k, k + 1)[0];
+      const all = [hd, ...parts];
+      const ref = new SC.TextLine(hd.text.slice(k) + parts.map((t) => t.text).join(""), 0, x0, Math.min(...all.map((t) => t.y0)),
+        parts[parts.length - 1].x1, Math.max(...all.map((t) => t.y1)), hd.height, []);
+      for (const t of parts) for (const list of [lines, real]) if (list.includes(t)) list.splice(list.indexOf(t), 1);
+      real.push(ref);
+      const at = lines.indexOf(hd), head = hd.text.slice(0, k).trim();
+      if (head) lines[at] = new SC.TextLine(head, 0, hd.x0, hd.y0, hd.charBox(k - 1, k)[2], hd.y1, hd.height, hd.glyphs);
+      else lines.splice(at, 1);
+    }
   }
 
   // --- tags, tokens and cross-references -----------------------------------------
@@ -461,6 +530,67 @@
     return [[ln.cx, ln.cy], [ln.x0, ln.y0, ln.x1, ln.y1], false];
   }
 
+  /**
+   * The blades (slanted strokes) of the contact a label belongs to: the one nearest to the
+   * label first, then the other poles of the same contact ("1-2 3-4 5-6" side by side), up
+   * to the label of the next device.
+   */
+  function contactBlades(tagLn, refLn, { slanted, upright }, tagLines) {
+    const H = tagLn.height;
+    const x0 = Math.min(tagLn.x0, refLn.x0), x1 = Math.max(tagLn.x1, refLn.x1);
+    const y0 = Math.min(tagLn.y0, refLn.y0), y1 = Math.max(tagLn.y1, refLn.y1);
+    let best = null;
+    for (const st of slanted) {
+      const cx = (st.x0 + st.x1) / 2, cy = (st.y0 + st.y1) / 2;
+      if (st.size < 0.8 * H || st.size > 5 * H) continue;
+      let d;
+      if (cy > y0 - H && cy < y1 + H) {
+        if (cx > x1 - 0.8 * H && cx < x1 + 4 * H) d = Math.max(0, st.x0 - x1) + Math.abs(cy - (y0 + y1) / 2);
+        else if (cx < x0 && cx > x0 - 4 * H) d = 4 * H + x0 - cx;
+      }
+      if (d === undefined && cx > x0 - H && cx < x1 + 2 * H) {
+        if (cy >= y1 && cy < y1 + 3 * H) d = 1.5 * H + cy - y1; // drawn sideways under its label
+        else if (cy <= y0 && cy > y0 - 3 * H) d = 2.5 * H + y0 - cy;
+      }
+      if (d !== undefined && (!best || d < best.d)) best = { d, st, cx, cy };
+    }
+    if (!best) return [];
+    // the contact stands on its wire: the end of the blade where a vertical line goes on
+    const onWire = (st) => {
+      const [[ax, ay], [bx, by]] = st.pts;
+      const joins = (x, y) => upright.some((u) => Math.abs(u.x0 - x) < 0.08 * H && Math.min(Math.abs(u.y0 - y), Math.abs(u.y1 - y)) < 0.15 * H);
+      const a = joins(ax, ay), b = joins(bx, by);
+      return [a === b ? (ax + bx) / 2 : a ? ax : bx, (ay + by) / 2];
+    };
+    const out = [onWire(best.st)];
+    if (best.cx <= x1 - 0.8 * H) return out;
+    const next = Math.min(...tagLines.map(([, t]) => t).filter((t) => t.rot === 0 && t.x0 > x1 && t.y0 < best.cy + 2 * H && t.y1 > best.cy - 2 * H).map((t) => t.x0));
+    const poles = slanted.map((st) => [(st.x0 + st.x1) / 2, (st.y0 + st.y1) / 2, st.size, st])
+      .filter(([x, y, size]) => x > best.cx + 0.5 * H && x < next && Math.abs(y - best.cy) < 0.2 * H && Math.abs(size - best.st.size) < 0.15 * size).sort((a, b) => a[0] - b[0]);
+    for (const [x, , , st] of poles) if (x - out[out.length - 1][0] < 6 * H) out.push(onWire(st));
+    return out;
+  }
+
+  /**
+   * How well a reference fits a symbol.  `points`: [x, y, box?], the places it may be
+   * referred to by.  2: a point lies in the zone named, or its box stands across the border;
+   * 1: only just outside (NEAR of a zone); 0: elsewhere.
+   */
+  const EXACT = 0.08, ON_WIRE = 0.03, NEAR = 0.35;
+  function fit(page, ref, points) {
+    const r = page.grid.rect(ref.row, ref.col, page.width, page.height);
+    if (!r) return 0;
+    const off = (v, a, b) => Math.max(0, a - v, v - b) / (b - a);
+    let best = 0;
+    for (const [x, y, b] of points) {
+      const dx = off(x, r[0], r[2]), dy = off(y, r[1], r[3]);
+      const across = !b || (Math.min(b[2], r[2]) - Math.max(b[0], r[0]) > 0.5 && Math.min(b[3], r[3]) - Math.max(b[1], r[1]) > 0.5);
+      if (across && dx <= (b ? EXACT : ON_WIRE) && dy <= EXACT) return 2;
+      if (dx <= NEAR && dy <= NEAR) best = 1;
+    }
+    return best;
+  }
+
   function contactAnchor(tagLn, refLn, geometry) {
     const H = tagLn.height;
     const x0 = Math.min(tagLn.x0, refLn.x0), x1 = Math.max(tagLn.x1, refLn.x1);
@@ -471,7 +601,7 @@
       if (st.size < 1.5 * H) continue;
       // a contact drawn sideways carries its label above or below it
       if (st.x1 > x0 && st.x0 < x1 && st.x1 - st.x0 < 12 * H) {
-        const gap = st.y0 >= y1 - 0.3 * H ? st.y0 - y1 : st.y1 <= y0 + 0.3 * H ? y0 - st.y1 : -1;
+        const gap = st.y0 >= y1 - 0.3 * H ? st.y0 - y1 : st.y1 <= y0 + 0.3 * H ? y0 - st.y1 : -Infinity;
         if (gap >= -0.3 * H && gap < 2.5 * H) {
           const d = Math.max(0, gap) + 1.5 * H;
           if (!best || d < best.d) best = { d, sx: (x0 + x1) / 2, side: 0, sy: st.y0 >= y1 - 0.3 * H ? st.y0 : st.y1, below: st.y0 >= y1 - 0.3 * H };
@@ -515,6 +645,49 @@
     return lines.filter((ln) => /^\d{1,3}(?:\.\d{1,3})?$/.test(compact(ln.text)) && Math.abs(ln.cx - anchor[0]) < 3 * H && Math.abs(ln.cy - anchor[1]) < 6 * H);
   }
 
+  const isRating = (text) => {
+    const t = compact(text).toUpperCase();
+    return RATING.test(t) || /^\d+(?:\.\d+)?-\d+(?:\.\d+)?M?A$/.test(t); // "0.63-1A"
+  };
+
+  /**
+   * A reference beside its name instead of under it:
+   *   "/59.D4 [ -47X ]"   left of the box the name is written in
+   *   "-F1"
+   *   "20A  /60.C4"       after the rating, which stands under the name
+   */
+  function besideLabel(x, tagLines, lines, bx) {
+    const r = x.line, H = r.height;
+    let best = null;
+    for (const [tag, ln] of tagLines) {
+      if (ln === r || ln.rot !== 0) continue;
+      const box = Math.abs(ln.cy - r.cy) < 1.5 * H && ln.x0 > r.x1 &&
+        bx.find((b) => b[0] <= ln.x0 && ln.x1 <= b[2] && b[1] <= ln.y0 && ln.y1 <= b[3] && b[0] - r.x1 > -0.3 * H && b[0] - r.x1 < 2 * H && b[3] - b[1] < 8 * H);
+      const rating = !box && r.y0 - ln.y1 > -0.5 * H && r.y0 - ln.y1 < 1.6 * H && r.x0 - ln.x1 < 3 * H && r.x0 > ln.x0 &&
+        lines.find((m) => m.rot === 0 && isRating(m.text) && Math.abs(m.cy - r.cy) < 0.6 * H && m.x1 <= r.x0 && r.x0 - m.x1 < 3 * H && overlap(m.x0, m.x1, ln.x0, ln.x1) > 0);
+      if (!box && !rating) continue;
+      const d = Math.abs(ln.cx - r.cx) + Math.abs(ln.cy - r.cy);
+      if (!best || d < best[0]) best = [d, tag, ln];
+    }
+    return best;
+  }
+
+  /**
+   * Under a name: a row of a contact table ("5 _/_ 9 /46.D4") or the back-reference of a
+   * contact?  The terminals of a row are digits as tall as the reference; a wire or a dash
+   * of a frame that reads as "1" somewhere on the line does not make it one.
+   */
+  function isTableRow(x, tagLn, lines) {
+    const terms = rowTerminals(x, lines);
+    if (!terms.length) return false;
+    if (terms.some((t) => !/^1+$/.test(t))) return true;
+    const r = x.line, H = r.height;
+    const bar = lines.find((o) => o !== r && o.rot === 0 && /^1+$/.test(compact(o.text)) && Math.abs(o.cy - r.cy) <= 0.5 * H && o.x1 <= r.x0 + 0.1 * H && r.x0 - o.x1 <= 14 * H);
+    if (!bar) return !/^[|1]+$/.test(compact(r.text).split("/")[0]);
+    // the real terminal 1 has the size of the reference and stands over the same baseline
+    return Math.abs(bar.height - H) < 0.25 * H && Math.abs(bar.y1 - r.y1) < 0.2 * H && r.x0 - bar.x1 < 9 * H && bar.x0 >= tagLn.x0 - 3 * H;
+  }
+
   function rowTerminals(x, lines) {
     const ln = x.line, H = ln.height;
     const prefix = compact(ln.text);
@@ -531,11 +704,15 @@
       if (other === ln || other.rot !== ln.rot || ln.rot !== 0) continue;
       if (Math.abs(other.cy - ln.cy) > 0.5 * H || other.x1 > ln.x0 + 0.1 * H || ln.x0 - other.x1 > 14 * H) continue;
       const t = compact(other.text);
-      if (TERM.test(t)) cands.push([other.x0, t]);
+      if (TERM.test(t)) cands.push([other.x0, t, other.x1]);
     }
+    // the last terminal stands close to the reference, with the contact symbol at most between
+    if (cands.length && !terms.length && Math.min(...cands.map((c) => ln.x0 - c[2])) > 9 * H) return [];
     cands.sort((a, b) => a[0] - b[0]);
-    terms = cands.map((c) => c[1]).slice(-2).concat(terms);
-    return terms.slice(-2);
+    terms = cands.map((c) => c[1]).slice(-2).concat(terms).slice(-2);
+    // "32A /60.C4" is the rating of the device beside its reference, "H15 /59.D4" a wire
+    // number: a table row has at least one plain terminal number
+    return terms.some((t) => /^\d/.test(t) && !RATING.test(t)) ? terms : [];
   }
 
   function groupRows(rows) {
@@ -573,7 +750,6 @@
 
     const xs = [];
     for (const ln of lines) for (const x of xrefs(ln)) xs.push(x);
-    const usedTags = new Set();
 
     // contact labels: tag with a back-reference right below (or beside) it; a few labels
     // leave out the dash ("51-1" over "/15.E2"), those count only right above a reference
@@ -602,20 +778,28 @@
         for (const [tag, ln] of tagLines) {
           if (ln.rot !== 0 || ln === x.line) continue;
           const gap = x.line.y0 - ln.y1;
-          if (gap < 1.6 * H || gap > 3.6 * H || overlap(ln.x0, ln.x1, x.line.x0, x.line.x1) < 0.3 * Math.min(ln.x1 - ln.x0, x.line.x1 - x.line.x0)) continue;
+          if (gap < 1.4 * H || gap > 4.2 * H || overlap(ln.x0, ln.x1, x.line.x0, x.line.x1) < 0.3 * Math.min(ln.x1 - ln.x0, x.line.x1 - x.line.x0)) continue;
           const between = lines.filter((m) => m !== ln && m !== x.line && m.rot === 0 && m.cy > ln.y1 && m.cy < x.line.y0 &&
             overlap(m.x0, m.x1, Math.min(ln.x0, x.line.x0), Math.max(ln.x1, x.line.x1)) > 0);
-          if (between.length === 1 && RATING.test(compact(between[0].text)) && (!best || gap < best[0])) best = [gap, tag, ln];
+          // one or two lines of rating ("fault current 30mA", "16A")
+          if ((between.length === 1 || (between.length === 2 && gap > 2.4 * H)) && between.some((m) => isRating(m.text)) && (!best || gap < best[0])) best = [gap, tag, ln];
         }
       }
-      if (best && !rowTerminals(x, lines).length) backrefOf.set(x, [best[1], best[2]]);
+      if (!best && x.line.rot === 0) best = besideLabel(x, tagLines, lines, bx);
+      if (best && !isTableRow(x, best[2], lines)) backrefOf.set(x, [best[1], best[2]]);
     }
 
+    const slanted = geometry.filter((st) => st.pts.length === 2 && st.x1 - st.x0 > 0.12 * st.size && st.y1 - st.y0 > 0.12 * st.size);
+    const blades = { slanted, upright: geometry.filter((st) => st.x1 - st.x0 < 0.15 && st.y1 - st.y0 > 1) };
     for (const x of xs) {
       if (!backrefOf.has(x)) continue;
       const [tag, ln] = backrefOf.get(x);
-      usedTags.add(ln);
-      const [anchor, box] = contactAnchor(ln, x.line, geometry);
+      const [middle, box] = contactAnchor(ln, x.line, geometry);
+      // blades away from the symbol the label stands at belong to a neighbour
+      const near = (p) => p[0] > box[0] - ln.height && p[0] < box[2] + ln.height;
+      const poles = contactBlades(ln, x.line, blades, tagLines);
+      const points = poles.length && near(poles[0]) ? poles : [];
+      const anchor = points[0] || middle;
       const z = info.zoneOf(anchor[0], anchor[1]);
       if (z) {
         const zones = info.grid.zones(box);
@@ -626,7 +810,7 @@
         for (const t of terms) for (const k of info.grid.zones([t.x0, t.y0, t.x1, t.y1])) zones.add(k);
         // ... or by the zone of its label (contacts drawn sideways carry the label above them)
         for (const k of info.grid.zones([ln.x0, ln.y0, ln.x1, ln.y1])) zones.add(k);
-        info.contacts.push({ tag, page: info.index, line: ln, backref: x, anchor, zone: z, terminals: terms.map((t) => compact(t.text)), zones });
+        info.contacts.push({ tag, page: info.index, line: ln, backref: x, anchor, zone: z, terminals: terms.map((t) => compact(t.text)), zones, points: points.length ? points : [anchor] });
       }
     }
 
@@ -645,46 +829,98 @@
       const terms = rowTerminals(x, lines);
       if (terms.length) rows.push({ terminals: terms, xref: x });
     }
-    const coilTags = tagLines.filter(([, ln]) => !usedTags.has(ln));
     // cross-references that are neither a contact's back-reference nor a table row
     // (wire continuations, notes, or text the reader could not place)
     info.looseXrefs = xs.filter((x) => !backrefOf.has(x) && !rows.some((r) => r.xref === x));
-    for (const table of groupRows(rows)) {
-      const tx0 = Math.min(...table.map((r) => r.xref.line.x0));
-      const tx1 = Math.max(...table.map((r) => r.xref.line.x1));
-      const ty0 = Math.min(...table.map((r) => r.xref.line.y0));
-      const ty1 = Math.max(...table.map((r) => r.xref.line.y1));
-      const H = table[0].xref.line.height;
-      const tcx = (tx0 + tx1) / 2;
-      let best = null;
-      for (const [tag, ln] of coilTags) {
-        const [[ax], box, hasBox] = coilAnchor(ln, bx);
-        const top = Math.min(box[1], ln.y0), bottom = Math.max(box[3], ln.y1);
-        // the table sits under its coil, or occasionally right above it
-        let dv;
-        if (ln.cy <= ty0 && ty0 - ln.cy <= 45 * H) dv = 0.15 * Math.max(0, ty0 - bottom);
-        else if (ln.cy > ty1 && top - ty1 >= -0.5 * H && top - ty1 < 4 * H) dv = 10 + 0.5 * Math.max(0, top - ty1);
-        else continue;
-        // distance from the table centre to the coil box; a tag without a coil box is a poor match
-        const off = tcx < box[0] ? box[0] - tcx : tcx > box[2] ? tcx - box[2] : 0;
-        const d = off + 0.2 * Math.abs(ax - tcx) + dv + (hasBox ? 0 : 40);
-        if (!best || d < best[0]) best = [d, tag, ln];
+    for (const x of info.looseXrefs) x.arrow = isArrowRef(x);
+    info.link = { tables: groupRows(rows), boxes: bx, tagLines, blades };
+  }
+
+  /**
+   * Second pass, once every sheet is known: which labels are contacts and which coil each
+   * contact table belongs to.  In some sets every device carries a reference to its row in
+   * the equipment list ("-K2 /57.D4" under the coil): that label is the device itself, not
+   * a contact of it, and only the kind of sheet 57 tells the two apart.
+   * `isList(page, sheet)` says whether a sheet of the page's series is an equipment list.
+   */
+  function linkPages(pages, isList) {
+    for (const info of pages) {
+      if (!info.link) continue;
+      const { tables, boxes: bx, tagLines, blades } = info.link;
+      info.link = null;
+      info.devices = info.contacts.filter((c) => isList(info, c.backref.sheet));
+      info.contacts = info.contacts.filter((c) => !info.devices.includes(c));
+      const usedTags = new Set(info.contacts.map((c) => c.line));
+      const coilTags = tagLines.filter(([, ln]) => !usedTags.has(ln));
+      // where a device without a contact table stands: its boxes and its poles
+      const cw = info.grid.cols.length > 1 ? Math.abs(info.grid.cols[1][1] - info.grid.cols[0][1]) : info.width;
+      for (const [, ln] of coilTags) {
+        if (!ln.boxes.length) continue;
+        ln.points = ln.boxes.flatMap((b) => boxPoints(b, cw)).concat(contactBlades(ln, ln, blades, tagLines));
       }
-      if (!best) { info.orphanTables.push(table); continue; }
-      const [, tag, ln] = best;
-      const [anchor, box] = coilAnchor(ln, bx);
-      const z = info.zoneOf(anchor[0], anchor[1]);
-      if (!z) continue;
-      let coil = info.coils.find((c) => c.line === ln);
-      if (!coil) {
-        const zones = info.grid.zones(box);
-        zones.add(zkey(z.row, z.col));
-        for (const b of deviceBoxes(ln, bx, tagLines)) for (const k of info.grid.zones(b)) zones.add(k);
-        coil = { tag, page: info.index, line: ln, anchor, zone: z, rows: [], zones };
-        info.coils.push(coil);
-      }
-      coil.rows.push(...table);
+      for (const table of tables) assignTable(info, table, coilTags, tagLines, bx, blades);
     }
+  }
+
+  /** Places a coil or device may be referred to by: wide ones (a latching relay, a breaker
+   *  with its poles side by side) by either half. */
+  function boxPoints(b, zoneWidth) {
+    const w = b[2] - b[0], h = b[3] - b[1], cy = (b[1] + b[3]) / 2;
+    const at = w > 2.6 * h || w > 0.35 * zoneWidth ? [0.5, 0.2, 0.8] : [0.5];
+    return at.map((f) => [b[0] + f * w, cy, b]);
+  }
+
+  function assignTable(info, table, coilTags, tagLines, bx, blades) {
+    const tx0 = Math.min(...table.map((r) => r.xref.line.x0));
+    const tx1 = Math.max(...table.map((r) => r.xref.line.x1));
+    const ty0 = Math.min(...table.map((r) => r.xref.line.y0));
+    const ty1 = Math.max(...table.map((r) => r.xref.line.y1));
+    const H = table[0].xref.line.height;
+    const tcx = (tx0 + tx1) / 2;
+    let best = null;
+    for (const [tag, ln] of coilTags) {
+      const [[ax], box, hasBox] = coilAnchor(ln, bx);
+      const top = Math.min(box[1], ln.y0), bottom = Math.max(box[3], ln.y1);
+      // the table sits under its coil, or occasionally right above it
+      let dv;
+      if (ln.cy <= ty0 && ty0 - ln.cy <= 45 * H) dv = 0.15 * Math.max(0, ty0 - bottom);
+      else if (ln.cy > ty1 && top - ty1 >= -0.5 * H && top - ty1 < 4 * H) dv = 10 + 0.5 * Math.max(0, top - ty1);
+      else continue;
+      // distance from the table centre to the coil box; a tag without a coil box is a poor match
+      const off = tcx < box[0] ? box[0] - tcx : tcx > box[2] ? tcx - box[2] : 0;
+      // far to the side it is the table of another device, whose name was not found; a table
+      // may stand right beside a breaker, though
+      if (off > 10 * ln.height) {
+        if (!ln.reach) ln.reach = deviceBoxes(ln, bx, tagLines);
+        if (!ln.reach.some((b) => tx0 - 9 * H < b[2] + 2 * ln.height && tx1 > b[0] - 2 * ln.height)) continue;
+      }
+      const d = off + 0.2 * Math.abs(ax - tcx) + dv + (hasBox ? 0 : 40);
+      if (!best || d < best[0]) best = [d, tag, ln];
+    }
+    if (!best) { info.orphanTables.push(table); return; }
+    const [, tag, ln] = best;
+    const [anchor, box] = coilAnchor(ln, bx);
+    const z = info.zoneOf(anchor[0], anchor[1]);
+    if (!z) return;
+    let coil = info.coils.find((c) => c.line === ln);
+    if (!coil) {
+      const zones = info.grid.zones(box);
+      zones.add(zkey(z.row, z.col));
+      const cw = info.grid.cols.length > 1 ? Math.abs(info.grid.cols[1][1] - info.grid.cols[0][1]) : info.width;
+      const points = boxPoints(box, cw);
+      for (const b of deviceBoxes(ln, bx, tagLines)) {
+        for (const k of info.grid.zones(b)) zones.add(k);
+        points.push(...boxPoints(b, cw));
+      }
+      // a name just across the border from its coil: worth a look, not certainly wrong
+      for (const k of info.grid.zones([ln.x0, ln.y0, ln.x1, ln.y1])) zones.add(k);
+      coil = { tag, page: info.index, line: ln, anchor, zone: z, rows: [], zones, points };
+      // a breaker or a switch: any of its poles is its place
+      const poles = contactBlades(ln, ln, blades, tagLines);
+      if (poles.length > 1) coil.points.push(...poles);
+      info.coils.push(coil);
+    }
+    coil.rows.push(...table);
   }
 
   // --- BOM pages -----------------------------------------------------------------
@@ -818,7 +1054,7 @@
    * start further right.  So: long rules grouped by where they start, and the group of the
    * longest ones is taken.
    */
-  function tableRules(strokes, w) {
+  function tableRules(strokes, w, h) {
     // a rule may be drawn in pieces (cell by cell) or as part of a polyline: join the
     // horizontal pieces that continue each other
     const byY = new Map();
@@ -826,6 +1062,7 @@
       const p = st.pts;
       for (let k = 0; k + 1 < p.length; k++) {
         if (Math.abs(p[k][1] - p[k + 1][1]) > 0.1 || Math.abs(p[k][0] - p[k + 1][0]) < 5) continue;
+        if (p[k][1] < 0.05 * h || p[k][1] > 0.88 * h) continue; // sheet frame and title block
         const key = Math.round(p[k][1] * 4);
         if (!byY.has(key)) byY.set(key, []);
         byY.get(key).push([Math.min(p[k][0], p[k + 1][0]), Math.max(p[k][0], p[k + 1][0]), p[k][1]]);
@@ -865,11 +1102,16 @@
   function analysePage(src, lib, opts = {}) {
     const { index, width: w, height: h, strokes } = src;
     const real = realTextLines(src.textItems || [], src.viewportTransform);
-    const lines = SC.readPage(strokes, lib).concat(real);
+    const read = SC.readPage(strokes, lib);
+    joinSplitRefs(read, real);
+    const lines = read.concat(real);
     const grid = findGrid(lines, w, h, strokes);
+    // references count the drawings of a series: the number at the end of the drawing number.
+    // The SHEET field normally repeats it, but some clients' title blocks number the sheets of
+    // the whole contract there ("THIS SHEET: 10.11"), and a bound-in vendor drawing has its own.
     let sheet = findSheetNumber(lines, w, h);
-    const [series, dwgNo] = findDrawingNumber(lines, w, h);
-    if (sheet === null) sheet = dwgNo;
+    const [series, dwgNo, dwgReal] = findDrawingNumber(lines, w, h);
+    if (sheet === null || (dwgReal && dwgNo !== null)) sheet = dwgNo;
     const realText = (src.textItems || []).map((it) => it.str).join(" ");
     const texts = lines.map((ln) => ln.text).join(" ");
     // equipment lists that show each device's symbol in its row ("Destination",
@@ -878,17 +1120,23 @@
     const up = (realText + " " + texts).toUpperCase();
     // ... recognised by its headings, or by the "12/G6" positions it lists
     const positions = lines.filter((ln) => /^\d{1,3}\/[A-L]\d{1,2}$/.test(compact(ln.text))).length;
-    const equipmentList = (up.includes("DESTINATION") && (up.includes("POSITION") || up.includes("EQUIPMENT"))) || positions >= 3;
-    const hrules = equipmentList ? tableRules(strokes, w) : [];
+    const isBom = (realText.includes("DESIGNATION") || texts.includes("DESIGNATION")) && (realText.includes("QTY") || texts.includes("QTY"));
+    const equipmentList = (up.includes("DESTINATION") && (up.includes("POSITION") || up.includes("EQUIPMENT"))) || positions >= (isBom ? 1 : 3);
+    const hrules = equipmentList ? tableRules(strokes, w, h) : [];
     let kind;
-    if ((realText.includes("DESIGNATION") || texts.includes("DESIGNATION")) && (realText.includes("QTY") || texts.includes("QTY"))) kind = "bom";
+    if (isBom) kind = "bom";
     else if (grid.cols.length && grid.rows.length) kind = "schematic";
     else kind = "other";
+    // where symbols are drawn on an equipment list (centres of the strokes, rules left out)
+    const drawn = [];
+    if (equipmentList) for (const st of strokes) if (st.size > 0.8 && st.size < 60) drawn.push([(st.x0 + st.x1) / 2, (st.y0 + st.y1) / 2]);
+    // ... and the "41/D1" positions in the row of a device
+    if (equipmentList) for (const ln of lines) if (/^\d{1,3}\/[A-L]\d{1,2}$/.test(compact(ln.text))) drawn.push([ln.cx, ln.cy]);
     const info = {
-      index, width: w, height: h, sheet, series, kind, grid, lines, equipmentList, hrules,
+      drawn, index, width: w, height: h, sheet, series, kind, grid, lines, equipmentList, hrules,
       // our own title block (vendor drawings bound into the set have their own numbering)
       titled: lines.some((ln) => isDwgLabel(ln, h)),
-      coils: [], contacts: [], bomRows: [], tags: new Map(), tokens: new Map(), looseXrefs: [], orphanTables: [],
+      coils: [], contacts: [], devices: [], link: null, bomRows: [], tags: new Map(), tokens: new Map(), looseXrefs: [], orphanTables: [],
       zoneOf(x, y) {
         const z = grid.zone(x, y);
         return z ? { sheet: this.sheet, row: z[0], col: z[1] } : null;
@@ -907,13 +1155,24 @@
       for (const g of ln.glyphs) if (many || !"|-/.,_·".includes(g.ch)) for (const st of g.atom.strokes) st.text = true;
     }
     if (opts.bom !== false && (kind === "bom" || kind === "schematic")) info.pack = SC.packSegments(strokes);
+    if (kind !== "schematic") {
+      for (const ln of lines) for (const tag of tagsIn(ln.text)) {
+        if (!info.tags.has(tag)) info.tags.set(tag, []);
+        info.tags.get(tag).push(ln);
+        ln.boxes = [];
+      }
+    }
     if (kind === "bom") info.bomRows = parseBom(info, strokes);
     else if (kind === "schematic") parseSchematic(info, strokes);
+    // the strokes behind each character are not needed any more; dense sheets have thousands
+    if (opts.bom === false) for (const ln of lines) for (const g of ln.glyphs) g.atom = null;
     return info;
   }
 
   SC.Grid = Grid;
   SC.analysePage = analysePage;
+  SC.linkPages = linkPages;
+  SC.fit = fit;
   SC.zkey = zkey;
   SC.pad2 = pad2;
   SC._test = { parseDesignations, parseSheetList, designationText, tagsIn, tokens, xrefs };

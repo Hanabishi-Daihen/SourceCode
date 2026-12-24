@@ -8,6 +8,8 @@
 
   const MIN_SCORE = 0.8;
   const ALT_MIN = 0.85; // a rescued shape must look this much like its character
+  const SPLIT_SCORE = 0.86; // every piece of a shape taken apart must read this clearly
+  const LOW_SCORE = 0.72; // below MIN_SCORE a character counts only inside a line of text
   const BIG_GLYPH = 16; // pt; larger text than MAX_GLYPH is read only as a name after a dash
   const BIG_STROKE = 20;
   const BIG_SCORE = 0.88;
@@ -76,6 +78,34 @@
     return r;
   }
 
+  /**
+   * Characters that touch each other ("/4" in a bold or very small font) come as one
+   * unreadable shape.  Take it apart: strokes that only come close, then a slash that
+   * leans on its neighbour.  Only a split whose every piece reads clearly counts.
+   */
+  function splitTouching(at, lib) {
+    if (at.strokes.length < 2 || at.h < 1 || at.w < 0.45 * at.h) return null;
+    const read = (atoms) => {
+      if (atoms.length < 2 || atoms.length > 6) return null;
+      const out = [];
+      for (const a of atoms) {
+        if (a.w <= 0.2 * at.h && a.h <= 0.2 * at.h) { out.push({ atom: a, ch: ".", rot: 0, score: 1, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 }); continue; }
+        const r = classifyAtom(a, lib, MIN_SCORE);
+        if (r.ch === null || r.score < SPLIT_SCORE || r.rot !== 0) return null;
+        out.push({ atom: a, ch: r.ch, rot: 0, score: r.score, x0: a.x0, y0: a.y0, x1: a.x1, y1: a.y1 });
+      }
+      const full = out.filter((g) => /[0-9A-Z]/.test(g.ch) && g.y1 - g.y0 > 0.6 * at.h);
+      return full.length && (full.length > 1 || out.some((g) => g.ch === "/")) ? out : null;
+    };
+    const apart = read(SC.buildAtoms(at.strokes, 1e9, 0.02 * at.h, false));
+    if (apart) return apart;
+    const k = at.strokes.findIndex((s) => s.pts.length === 2 && s.y1 - s.y0 > 0.8 * at.h && s.x1 - s.x0 > 0.2 * (s.y1 - s.y0) &&
+      s.x1 - s.x0 < 0.8 * (s.y1 - s.y0) && (s.pts[0][0] - s.pts[1][0]) * (s.pts[0][1] - s.pts[1][1]) < 0);
+    if (k < 0) return null;
+    const slash = SC.buildAtoms([at.strokes[k]], 1e9);
+    return read(slash.concat(SC.buildAtoms(at.strokes.filter((_, i) => i !== k), 1e9, 0.02 * at.h, false)));
+  }
+
   /** Glyphs of the page, and the shapes that look a bit more like drawing than text (rescue). */
   function classifyPage(strokes, lib, rescue = []) {
     const glyphs = [];
@@ -86,11 +116,18 @@
       }
       if (Math.max(at.w, at.h) > MAX_GLYPH || at.strokes.length > 25) continue;
       const r = classifyAtom(at, lib, MIN_SCORE);
+      const parts = r.ch === null || r.score < MIN_SCORE ? splitTouching(at, lib) : null;
+      if (parts) { glyphs.push(...parts); continue; }
       if (r.ch === null && r.alt && r.alt.score >= ALT_MIN) {
         rescue.push({ atom: at, ch: r.alt.ch, rot: r.alt.rot, score: r.alt.score, x0: at.x0, y0: at.y0, x1: at.x1, y1: at.y1 });
         continue;
       }
-      if (r.ch === null || r.score < MIN_SCORE) continue;
+      if (r.ch === null) continue;
+      if (r.score < MIN_SCORE) {
+        // a character drawn coarsely (very small text snapped to the plotter's raster)
+        if (r.score >= LOW_SCORE && /[0-9A-Z]/.test(r.ch)) rescue.push({ atom: at, ch: r.ch, rot: r.rot, score: r.score, low: true, x0: at.x0, y0: at.y0, x1: at.x1, y1: at.y1 });
+        continue;
+      }
       glyphs.push({ atom: at, ch: r.ch, rot: r.rot, score: r.score, x0: at.x0, y0: at.y0, x1: at.x1, y1: at.y1 });
     }
     return glyphs;
@@ -309,6 +346,8 @@
         const h = gv1 - gv0;
         if (h < 0.85 * H || h > 1.2 * H || gv0 < v0 - 0.2 * H || gv1 > v1 + 0.2 * H) continue;
         if (gu1 < u0 - 0.9 * H || gu0 > u1 + 0.9 * H) continue;
+        // a poor match only counts at exactly the height of the line and right at its text
+        if (g.low && (Math.abs(h - H) > 0.08 * H || gv0 < v0 - 0.08 * H || gv1 > v1 + 0.08 * H || gu1 < u0 - 0.45 * H || gu0 > u1 + 0.45 * H)) continue;
         g.used = true;
         fb[glyphs.length] = [gu0, gv0, gu1, gv1];
         l.members.push(glyphs.length);

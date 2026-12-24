@@ -100,7 +100,7 @@ export function build() {
   { const [x, y] = Sheet.at("E8"); s50.rect(x - 4, y - 16, x + 4, y + 16).line([x, y - 30], [x, y - 16]).line([x, y + 16], [x, y + 30]); }
   s8.contact("HL", "G6", "/50.E8", ["1", "2"]);
   s8.contact("23HL", "F6", "/50.G8", ["1", "2"]);
-  expect("BACKREF_ZONE", "-23HL", "/50.G8");
+  expect("LIST_ZONE", "-23HL", "/50.G8");
 
   // 14b. the same kind of list recognised without its headings, by the "12/G6" positions
   const s51 = new Sheet(51);
@@ -113,12 +113,13 @@ export function build() {
   { const [x, y] = Sheet.at("B8"); s51.rect(x - 4, y - 12, x + 4, y + 12); }
   s8.contact("FL", "C6", "/51.B8", ["1", "2"]);
   s8.contact("CONL", "D6", "/51.B8", ["1", "2"]); // B8 is in the row of -FL, not of -CONL
-  expect("BACKREF_ZONE", "-CONL", "/51.B8");
+  expect("LIST_ZONE", "-CONL", "/51.B8");
 
   // 16. the breaker's rating between its name and its reference to the equipment list
   //     (PP1043A: -QL1 / 32A. / /49.B7)
   { const [x, y] = Sheet.at("C3", 0.35, 0.45); s5.text(x, y + 6, "32A.", 5.5, { align: "right" }); s5.text(x, y + 14, "/50.B8", 7, { align: "right" }); }
   s50.text(505, 285, "-QL1", 7.3);
+  { const [x, y] = Sheet.at("B8"); s50.rect(x - 12, y - 14, x + 12, y + 14).line([x, y - 30], [x, y - 14]); }
 
   // 17. a contact table with no device near it is reported as unchecked, not skipped
   s7.tableRow(900, 150, "13", "14", "/06.B5");
@@ -131,5 +132,50 @@ export function build() {
   t5.coil("K1", "G5", [["13", "14", "/06.B2"]]);
   t6.contact("K1", "B2", "/05.G5", ["13", "14"]);
 
-  return { sheets: [t5, t6, s5, s6, s7, s8, s50, s51], expected, zones };
+  // ---- a client's title block and lettering (PP0972D, PP0978D) ----
+  const client = (n) => new Sheet(n, { titled: false }).clientTitle("CD-PPCLNT-3S", n, "10.11");
+  const c40 = client(40), c41 = client(41), c56 = client(56);
+
+  // 18. references count the drawing number (-40, -41), not "THIS SHEET: 10.11"; every
+  //     device names its row in the equipment list under its tag, and is still the device
+  c40.coil("K1", "E2", [["13", "14", "/41.C2"], ["21", "22", "/41.C4"]]);
+  { const [x, y] = Sheet.at("E2"); c40.real(x - 14, y + 8, "/56.B4", 5, { align: "right" }); }
+  c41.contact("K1", "C2", "/40.E2", ["13", "14"]);
+  c41.contact("K1", "C4", "/40.E2", ["21", "22"]);
+  c56.real(320, 60, "APPARATUS", 6).real(320, 70, "DESIGNATION", 6).real(60, 65, "QTY", 6);
+  for (const y of [90, 330, 560]) c56.line([50, y], [1100, y]);
+  c56.line([310, 300], [1100, 300]);
+  c56.real(330, 312, "-K1", 6).real(560, 312, "40/E2", 6).real(330, 540, "-K2", 6).real(560, 540, "41/E6", 6);
+  { const [x, y] = Sheet.at("B4"); c56.rect(x - 14, y - 7, x + 14, y + 7).line([x, y - 30], [x, y - 7]).line([x, y + 7], [x, y + 30]); }
+
+  // 19. ... and a device that points into the row of another one
+  c41.coil("K2", "E6", [["13", "14", "/40.C7"]]);
+  { const [x, y] = Sheet.at("E6"); c41.real(x - 14, y + 8, "/56.B4", 5, { align: "right" }); }
+  c40.contact("K2", "C7", "/41.E6", ["13", "14"]);
+  expect("LIST_ZONE", "-K2", "/56.B4");
+
+  // 20. a zone corrected by hand: "/40." in stroke text, "C" in a font, "8" in stroke text
+  c41.coil("K3", "E8", [["13", "14", ""]]);
+  { const row = c41.lastRow; c41.text(row.x + 31, row.y, "/40.", 4.5); c41.real(row.x + 46, row.y, "C", 4.5); c41.text(row.x + 50, row.y, "8", 4.5); }
+  c40.contact("K3", "C8", "/41.E8", ["13", "14"]);
+
+  // 21. the switch position "ON" at the height of a contact label is not a terminal number,
+  //     nor is a piece of a dashed frame (PP0961B -LK1)
+  s8.contact("K21", "B9", "/07.G5", ["9", "8"]);
+  { const [x, y] = Sheet.at("B9"); s8.text(x - 95, y + 0.5, "0N", 7.2); }
+  s7.coil("K21", "G5", [["9", "8", "/08.B9"]]);
+
+  // 22. the zone in the table holds another contact of the relay; the numbers tell them
+  //     apart (PP0978D -QL13: /44.D4 for a contact on sheet 45)
+  s7.coil("K22", "B4", [["5", "9", "/08.A2"], ["6", "10", "/08.A2"]]);
+  s8.contact("K22", "A2", "/07.B4", ["9", "5"]);
+  s8.contact("K22", "A6", "/07.B4", ["10", "6"]);
+  expect("COIL_TABLE_ZONE", "-K22", "6-10", "/08.A2", "แก้ /08.A2 เป็น /08.A6");
+
+  // 23. a symbol just across the border from the zone named: a question, not an error
+  s7.coil("K23", "B6", [["5", "9", "/08.A8"]]);
+  s8.contact("K23", "A9", "/07.B6", ["9", "5"], { fx: 0.13 });
+  expect("NEAR_ZONE", "-K23", "/08.A8", "/08.A9");
+
+  return { sheets: [t5, t6, s5, s6, s7, s8, s50, s51, c40, c41, c56], expected, zones };
 }

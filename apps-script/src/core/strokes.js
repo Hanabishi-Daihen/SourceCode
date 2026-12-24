@@ -187,8 +187,65 @@
     return false;
   }
 
-  /** Union touching small strokes into atoms (connected components). */
-  function buildAtoms(strokes, maxSize, tol = 0.3) {
+  /**
+   * Index pairs [i, j, i, j, ...] (i < j, in order) of the strokes whose boxes come within
+   * `pad` of each other.  A dense sheet has 50,000 short strokes: the cells are small, and a
+   * pair is taken only in the first cell both strokes reach, so nothing has to be remembered.
+   */
+  function nearPairs(small, pad) {
+    const n = small.length, CELL = 3;
+    const grid = new Map();
+    const gx = new Int32Array(n), gy = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const s = small[i];
+      const ax = (gx[i] = Math.floor((s.x0 - pad) / CELL)), ay = (gy[i] = Math.floor((s.y0 - pad) / CELL));
+      const bx = Math.floor(s.x1 / CELL), by = Math.floor(s.y1 / CELL);
+      for (let x = ax; x <= bx; x++) for (let y = ay; y <= by; y++) {
+        const key = x * 100003 + y;
+        const l = grid.get(key);
+        if (l) l.push(i); else grid.set(key, [i]);
+      }
+    }
+    const keys = [];
+    for (const [key, l] of grid) {
+      const m = l.length;
+      if (m < 2) continue;
+      for (let a = 0; a < m; a++) {
+        const i = l[a], s = small[i];
+        const x0 = s.x0 - pad, x1 = s.x1 + pad, y0 = s.y0 - pad, y1 = s.y1 + pad;
+        for (let b = a + 1; b < m; b++) {
+          const j = l[b], t = small[j];
+          if (t.x0 > x1 || t.x1 < x0 || t.y0 > y1 || t.y1 < y0) continue;
+          if (Math.max(gx[i], gx[j]) * 100003 + Math.max(gy[i], gy[j]) !== key) continue;
+          keys.push(i * n + j);
+        }
+      }
+    }
+    const sorted = Float64Array.from(keys).sort();
+    const out = new Int32Array(2 * sorted.length);
+    for (let k = 0; k < sorted.length; k++) {
+      const i = Math.floor(sorted[k] / n);
+      out[2 * k] = i; out[2 * k + 1] = sorted[k] - i * n;
+    }
+    return out;
+  }
+
+  function collect(small, find) {
+    const groups = new Map();
+    small.forEach((s, i) => {
+      const r = find(i);
+      let a = groups.get(r);
+      if (!a) groups.set(r, (a = new Atom()));
+      a.add(s);
+    });
+    return [...groups.values()];
+  }
+
+  /**
+   * Union touching small strokes into atoms (connected components).  `grow`: strokes of
+   * larger text may stand further apart.
+   */
+  function buildAtoms(strokes, maxSize, tol = 0.3, grow = true) {
     const small = strokes.filter((s) => s.size <= maxSize);
     const n = small.length;
     const parent = new Int32Array(n);
@@ -197,37 +254,12 @@
       while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; }
       return i;
     };
-    const cell = Math.max(maxSize, 1.0);
-    const pad = Math.max(tol, 0.5);
-    const grid = new Map();
-    small.forEach((s, i) => {
-      const gx0 = Math.floor((s.x0 - pad) / cell), gx1 = Math.floor((s.x1 + pad) / cell);
-      const gy0 = Math.floor((s.y0 - pad) / cell), gy1 = Math.floor((s.y1 + pad) / cell);
-      for (let gx = gx0; gx <= gx1; gx++) {
-        for (let gy = gy0; gy <= gy1; gy++) {
-          const key = gx * 100003 + gy;
-          let l = grid.get(key);
-          if (!l) grid.set(key, (l = []));
-          l.push(i);
-        }
-      }
-    });
-    const seen = new Set();
-    const pairs = [];
-    for (const idxs of grid.values()) {
-      for (let a = 0; a < idxs.length; a++) {
-        for (let b = a + 1; b < idxs.length; b++) {
-          let i = idxs[a], j = idxs[b];
-          if (i > j) { const t = i; i = j; j = t; }
-          const key = i * n + j;
-          if (!seen.has(key)) { seen.add(key); pairs.push([i, j]); }
-        }
-      }
-    }
-    pairs.sort((p, q) => p[0] - q[0] || p[1] - q[1]);
-    for (const [i, j] of pairs) {
+    const pairs = nearPairs(small, Math.max(tol, 0.6));
+    for (let k = 0; k < pairs.length; k += 2) {
+      const i = pairs[k], j = pairs[k + 1];
       if (find(i) !== find(j) && strokesTouch(small[i], small[j], tol)) parent[find(i)] = find(j);
     }
+    if (!grow) return collect(small, find);
     // second pass: larger text has proportionally larger gaps between its strokes
     const box = new Map();
     small.forEach((s, i) => {
@@ -238,20 +270,14 @@
     });
     const gsize = new Map();
     for (const [r, b] of box) gsize.set(r, Math.max(b[2] - b[0], b[3] - b[1]));
-    for (const [i, j] of pairs) {
+    for (let k = 0; k < pairs.length; k += 2) {
+      const i = pairs[k], j = pairs[k + 1];
       const ri = find(i), rj = find(j);
       if (ri === rj) continue;
       const t = Math.min(0.6, 0.075 * Math.max(gsize.get(ri) || 0, gsize.get(rj) || 0));
       if (t > tol && strokesTouch(small[i], small[j], t)) parent[ri] = rj;
     }
-    const groups = new Map();
-    small.forEach((s, i) => {
-      const r = find(i);
-      let a = groups.get(r);
-      if (!a) groups.set(r, (a = new Atom()));
-      a.add(s);
-    });
-    return [...groups.values()];
+    return collect(small, find);
   }
 
   SC.Stroke = Stroke;

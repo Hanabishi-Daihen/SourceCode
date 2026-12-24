@@ -167,7 +167,11 @@
   function inListRow(page, ln, ref) {
     const r = page.grid.rect(ref.row, ref.col, page.width, page.height);
     const band = listRow(page, ln);
-    return !!r && !!band && r[1] < band[1] - 0.5 && r[3] > band[0] + 0.5 && r[2] > ln.x1;
+    if (!r || !band || r[1] >= band[1] - 0.5 || r[3] <= band[0] + 0.5 || r[2] <= ln.x1) return false;
+    // ... and a symbol is drawn there
+    const dx = 0.08 * (r[2] - r[0]), dy = 0.08 * (r[3] - r[1]);
+    return page.drawn.some(([x, y]) => x > ln.x1 + ln.height && y > band[0] && y < band[1] &&
+      x > r[0] - dx && x < r[2] + dx && y > r[1] - dy && y < r[3] + dy);
   }
 
   /**
@@ -188,6 +192,42 @@
     return rows.length > 1 ? `${rows[0]}-${rows[rows.length - 1]}` : rows[0] || "?";
   }
 
+  /**
+   * 2: the reference names the place of the symbol; 1: only just next to it, with a part of
+   * the symbol or its label in the zone, which is a question for the reader (NEAR_ZONE)
+   * instead of being passed over; 0: no.
+   */
+  function hit(page, ref, item) {
+    if (page.sheet !== ref.sheet) return 0;
+    const f = SC.fit(page, ref, item.points);
+    return f === 1 && !ref.inZones(item.zone.sheet, item.zones) ? 0 : f;
+  }
+
+  // terminal numbers compared without the block prefix some makers add ("1.13" is 13)
+  const plain = (t) => t.replace(/^\d+\./, "");
+  const sharesTerminal = (row, c) => row.terminals.some((t) => c.terminals.some((o) => plain(o) === plain(t)));
+  const hasTerminals = (row, c) => row.terminals.every((t) => c.terminals.some((o) => plain(o) === plain(t)));
+
+  /** The zone(s) of a symbol as text: both when it stands on a border ("/08.D7 หรือ /08.D8"). */
+  function place(page, item) {
+    const main = zs(item.zone), [x, y] = item.anchor;
+    const r = page.grid.rect(item.zone.row, item.zone.col, page.width, page.height);
+    if (!r) return main;
+    const dx = 0.05 * (r[2] - r[0]), dy = 0.05 * (r[3] - r[1]);
+    for (const [px, py] of [[x - dx, y], [x + dx, y], [x, y - dy], [x, y + dy]]) {
+      const z = page.zoneOf(px, py);
+      if (z && SC.fit(page, z, item.points) === 2 && (z.row !== item.zone.row || z.col !== item.zone.col)) return `${main} หรือ ${zs(z)}`;
+    }
+    return main;
+  }
+
+  /** Zone of the symbol a name belongs to (of the name itself when no symbol was found). */
+  function symbolZone(page, ln) {
+    if (!ln.points) return zs(page.zoneOf(ln.cx, ln.cy));
+    const near = ln.points.reduce((a, b) => (Math.hypot(b[0] - ln.cx, b[1] - ln.cy) < Math.hypot(a[0] - ln.cx, a[1] - ln.cy) ? b : a));
+    return zs(page.zoneOf(near[0], near[1]));
+  }
+
   function check(pages, opts = {}) {
     let findings = [];
     const verified = { rows: 0, rowsOk: 0, contacts: 0, contactsOk: 0 };
@@ -202,6 +242,29 @@
       }
     }
     const bySeries = (pi) => ({ get: (s) => sheets.get(`${pages[pi].series}|${s}`) || null });
+    const isList = (p) => !!p && (p.equipmentList || p.kind === "bom");
+    SC.linkPages(pages, (page, sheet) => isList(bySeries(page.index).get(sheet)));
+
+    // A page none of whose references names a sheet of its series has its own numbering (a
+    // maker's drawing bound into the set) or a title block that could not be read: one line
+    // says that it was not checked, instead of an error for every reference on it.
+    const foreign = [];
+    for (const p of pages) {
+      if (p.kind !== "schematic") continue;
+      const refs = [...p.coils.flatMap((c) => c.rows.map((r) => r.xref)), ...p.contacts.map((c) => c.backref),
+        ...p.devices.map((c) => c.backref), ...p.orphanTables.flatMap((t) => t.map((r) => r.xref)), ...p.looseXrefs];
+      if (refs.length < 4 || refs.some((x) => bySeries(p.index).get(x.sheet))) continue;
+      foreign.push([p, refs]);
+      p.coils = []; p.contacts = []; p.devices = []; p.orphanTables = []; p.looseXrefs = [];
+    }
+    if (foreign.length) {
+      const nums = foreign.map(([p]) => (p.sheet !== null ? `SHEET ${pad2(p.sheet)}` : `หน้า ${p.index + 1}`));
+      const [first, refs] = foreign[0];
+      findings.push(finding("warning", "PAGE_UNCHECKED",
+        `${nums.slice(0, 8).join(", ")}${nums.length > 8 ? ` และอีก ${nums.length - 8} แผ่น` : ""}: เลข SHEET ที่อ้างถึงไม่อยู่ในชุดแบบนี้เลย (แบบของผู้ผลิตที่แนบมา หรืออ่านเลขแผ่นไม่ได้) จึงไม่ได้ตรวจ`,
+        "ถ้าเป็นแบบที่ต้องตรวจ ให้ดูว่ากรอบแบบมีช่อง DRAWING NO. หรือ SHEET ชัดเจน", first.index, first.sheet,
+        [mark(first.index, xb(refs[0]))].concat(foreign.slice(1, 12).map(([p, r]) => mark(p.index, xb(r[0]))))));
+    }
 
     const coils = new Map(), contacts = new Map();
     const sk = (page, tag) => `${pages[page].series}\u0000${tag}`;
@@ -226,9 +289,24 @@
       return out;
     }
 
+    /** Where a device stands that is not on the sheet a contact names (its contacts left out). */
+    function elsewhere(page, tag, list) {
+      const labels = new Set(list.map((c) => c.line));
+      const out = [];
+      for (const q of pages) {
+        if (q.series !== pages[page].series || q.sheet === null || q.kind !== "schematic" || isList(q)) continue;
+        for (const ln of q.tags.get(tag) || []) {
+          if (labels.has(ln) || !ln.boxes.length) continue;
+          out.push({ at: symbolZone(q, ln), mark: mark(q.index, bb(ln)) });
+          break;
+        }
+      }
+      return out.slice(0, 3);
+    }
+
     // a contact is "listed" when some table row of its coil points at its zones; a table
     // row that is wrong usually means one such unlisted contact: they are reported together
-    const listedIn = (c) => (coils.get(sk(c.page, c.tag)) || []).some((k) => k.rows.some((r) => r.xref.inZones(c.zone.sheet, c.zones)));
+    const listedIn = (c) => (coils.get(sk(c.page, c.tag)) || []).some((k) => k.rows.some((r) => hit(pages[c.page], r.xref, c)));
     const explained = new Set();
     const strayFor = new Map();
 
@@ -250,9 +328,30 @@
           }
           verified.rows++;
           const here = sameTag.filter((c) => c.page === target.index);
-          if (here.some((c) => x.inZones(c.zone.sheet, c.zones))) { verified.rowsOk++; continue; }
+          const there = here.filter((c) => hit(target, x, c) === 2);
+          if (there.length) {
+            // the zone holds a contact of this relay, but with other terminal numbers, while
+            // the one with the numbers of this row is drawn somewhere else
+            const other = there.every((c) => c.terminals.length > 1 && !sharesTerminal(row, c)) && row.terminals.length > 1 &&
+              sameTag.find((c) => hasTerminals(row, c) && !hit(pages[c.page], x, c));
+            if (!other) { verified.rowsOk++; continue; }
+            explained.add(other);
+            findings.push(finding("error", "COIL_TABLE_ZONE",
+              `-${tag} contact ${term}: ตารางใต้ coil ระบุ ${x} แต่ที่นั่นเป็น contact ${there[0].terminals.slice(0, 3).join("-")} ส่วน contact ${term} อยู่ที่ ${zs(other.zone)}`,
+              `แก้ ${x} เป็น ${place(pages[other.page], other)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(other.page, bb(other.line)), mark(target.index, bb(there[0].line))]));
+            continue;
+          }
           const occ = occurrences(target, tag);
-          if (occ.some(([, z]) => x.inZones(target.sheet, z))) { verified.rowsOk++; continue; }
+          // labels already judged as contacts are not looked at a second time, less exactly
+          const judged = new Set(here.map((c) => c.line));
+          if (occ.some(([ln, z]) => !judged.has(ln) && x.inZones(target.sheet, z))) { verified.rowsOk++; continue; }
+          const close = here.find((c) => hit(target, x, c) === 1);
+          if (close) {
+            findings.push(finding("warning", "NEAR_ZONE",
+              `-${tag} contact ${term}: ตารางใต้ coil ระบุ ${x} แต่สัญลักษณ์อยู่ในช่อง ${zs(close.zone)} ใกล้เส้นแบ่งช่อง`,
+              `ดูด้วยตาว่าควรเป็น ${x} หรือ ${zs(close.zone)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(close.page, bb(close.line))]));
+            continue;
+          }
           const byTerm = here.filter((c) => row.terminals.some((t) => c.terminals.includes(t)));
           const match = byTerm.length ? byTerm : here;
           // elsewhere in the set: a contact with these terminals that no row points at
@@ -266,13 +365,13 @@
             explained.add(best);
             findings.push(finding("error", "COIL_TABLE_ZONE",
               `-${tag} contact ${term}: ตารางใต้ coil ระบุ ${x} แต่ contact ${term} อยู่ที่ ${zs(best.zone)}`,
-              `แก้ ${x} เป็น ${zs(best.zone)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(best.page, bb(best.line))]));
+              `แก้ ${x} เป็น ${place(pages[best.page], best)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(best.page, bb(best.line))]));
           } else if (match.length) {
             const best = match[0];
             explained.add(best);
             findings.push(finding("error", "COIL_TABLE_ZONE",
               `-${tag} contact ${term}: ตารางใต้ coil ระบุ ${x} แต่ contact อยู่ที่ ${zs(best.zone)}`,
-              `แก้ ${x} เป็น ${zs(best.zone)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(best.page, bb(best.line))]));
+              `แก้ ${x} เป็น ${place(pages[best.page], best)}`, coil.page, sheetHere, [mark(coil.page, xb(x)), mark(best.page, bb(best.line))]));
           } else if (occ.length) {
             const ln = occ[0][0];
             const z = target.zoneOf(ln.cx, ln.cy);
@@ -300,6 +399,18 @@
       }
     }
 
+    // 1c) references whose device could not be made out: they are listed, not passed over.
+    //     Wires that go on to another sheet (arrows, text along the wire) are not meant.
+    for (const p of pages) {
+      if (p.kind !== "schematic" || !p.series || isList(p)) continue;
+      const loose = (p.looseXrefs || []).filter((x) => !x.arrow && x.line.rot === 0);
+      if (!loose.length) continue;
+      const refs = loose.map(String);
+      findings.push(finding("warning", "REF_UNCHECKED",
+        `เลขอ้างอิง ${refs.length} จุด (${refs.slice(0, 4).join(", ")}${refs.length > 4 ? " ..." : ""}) ระบุไม่ได้ว่าเป็นของอุปกรณ์ใด จึงยังไม่ได้ตรวจ`,
+        "ตรวจจุดเหล่านี้ด้วยตนเอง", p.index, p.sheet, loose.map((x) => mark(p.index, xb(x)))));
+    }
+
     // 2) contacts -> back-reference points at the coil/device, and the coil table lists the contact
     for (const cl of contacts.values()) {
       const tag = cl[0].tag;
@@ -312,12 +423,30 @@
         const bySheet = bySeries(c.page);
         if (ref) {
           const target = bySheet.get(ref.sheet);
-          let ok = coilList.some((k) => ref.inZones(k.zone.sheet, k.zones));
+          const found = target ? coilList.filter((k) => k.page === target.index).map((k) => [hit(target, ref, k), k]) : [];
+          let ok = found.some(([h]) => h === 2);
           const occ = target ? occurrences(target, tag) : [];
           if (!ok && target) {
-            const contactLines = new Set(cl.map((k) => k.line));
-            ok = occ.some(([ln, z]) => !contactLines.has(ln) && ref.inZones(target.sheet, z));
+            const contactLines = new Set(cl.map((k) => k.line).concat(coilList.map((k) => k.line)));
+            const others = occ.filter(([ln]) => !contactLines.has(ln));
+            ok = others.some(([ln, z]) => (ln.points ? SC.fit(target, ref, ln.points) === 2 : ref.inZones(target.sheet, z)));
+            const beside = ok || target.equipmentList ? null : others.find(([ln, z]) => ln.points && ref.inZones(target.sheet, z));
+            if (beside) {
+              const at = symbolZone(target, beside[0]);
+              findings.push(finding("warning", "NEAR_ZONE",
+                `-${tag} ที่ ${here} ระบุตำแหน่งอุปกรณ์เป็น ${ref} แต่สัญลักษณ์อยู่ในช่อง ${at} ใกล้เส้นแบ่งช่อง`,
+                `ดูด้วยตาว่าควรเป็น ${ref} หรือ ${at}`, c.page, c.zone.sheet, [mark(c.page, xb(ref)), mark(target.index, bb(beside[0]))]));
+              ok = true;
+            }
             if (!ok && target.equipmentList) ok = occ.some(([ln]) => inListRow(target, ln, ref));
+          }
+          const near = ok ? null : found.find(([h]) => h === 1);
+          if (near) {
+            const k = near[1];
+            findings.push(finding("warning", "NEAR_ZONE",
+              `contact -${tag} ที่ ${here} ระบุตำแหน่ง coil เป็น ${ref} แต่ coil อยู่ในช่อง ${zs(k.zone)} ใกล้เส้นแบ่งช่อง`,
+              `ดูด้วยตาว่าควรเป็น ${ref} หรือ ${zs(k.zone)}`, c.page, c.zone.sheet, [mark(c.page, xb(ref)), mark(k.page, bb(k.line))]));
+            ok = true;
           }
           if (!ok) {
             if (!target) {
@@ -326,25 +455,28 @@
             } else if (coilList.length) {
               const k = coilList[0];
               findings.push(finding("error", "BACKREF_ZONE", `contact -${tag} ที่ ${here} ระบุตำแหน่ง coil เป็น ${ref} แต่ coil -${tag} อยู่ที่ ${zs(k.zone)}`,
-                `แก้ ${ref} เป็น ${zs(k.zone)}`, c.page, c.zone.sheet, [mark(c.page, xb(ref)), mark(k.page, bb(k.line))]));
+                `แก้ ${ref} เป็น ${place(pages[k.page], k)}`, c.page, c.zone.sheet, [mark(c.page, xb(ref)), mark(k.page, bb(k.line))]));
             } else if (occ.length) {
               const ln = occ[0][0];
-              const z = target.zoneOf(ln.cx, ln.cy);
+              const z = symbolZone(target, ln);
               const band = target.equipmentList ? listRow(target, ln) : null;
               if (band) {
                 // equipment list: the reference should point at the symbol in the device's row
                 const rows = bandRows(target, band);
                 findings.push(finding("error", "BACKREF_ZONE",
-                  `-${tag} ที่ ${here} อ้างถึง ${ref} แต่ในตารางอุปกรณ์ SHEET ${pad2(ref.sheet)} แถวของ -${tag} อยู่ที่แถว ${rows} (ชื่ออยู่ที่ ${zs(z)})`,
+                  `-${tag} ที่ ${here} อ้างถึง ${ref} แต่ในตารางอุปกรณ์ SHEET ${pad2(ref.sheet)} แถวของ -${tag} อยู่ที่แถว ${rows} (ชื่ออยู่ที่ ${z})`,
                   `แก้ ${ref} ให้ชี้ไปที่สัญลักษณ์ในแถวของ -${tag} (แถว ${rows})`, c.page, c.zone.sheet,
                   [mark(c.page, xb(ref))].concat(occ.map(([o]) => mark(target.index, bb(o))))));
                 continue;
               }
-              findings.push(finding("error", "BACKREF_ZONE", `contact -${tag} ที่ ${here} ระบุตำแหน่งอุปกรณ์เป็น ${ref} แต่พบ -${tag} ที่ ${zs(z)}`,
-                `แก้ ${ref} เป็น ${zs(z)}`, c.page, c.zone.sheet, [mark(c.page, xb(ref))].concat(occ.map(([o]) => mark(target.index, bb(o))))));
+              findings.push(finding("error", "BACKREF_ZONE", `contact -${tag} ที่ ${here} ระบุตำแหน่งอุปกรณ์เป็น ${ref} แต่พบ -${tag} ที่ ${z}`,
+                `แก้ ${ref} เป็น ${z}`, c.page, c.zone.sheet, [mark(c.page, xb(ref))].concat(occ.map(([o]) => mark(target.index, bb(o))))));
             } else {
-              findings.push(finding("error", "BACKREF_NOT_FOUND", `contact -${tag} ที่ ${here} อ้างถึง ${ref} แต่ไม่พบ -${tag} ใน SHEET ${pad2(ref.sheet)}`,
-                `ตรวจสอบตำแหน่งอุปกรณ์ -${tag} หรือแก้ ${ref}`, c.page, c.zone.sheet, [mark(c.page, xb(ref))]));
+              const seen = elsewhere(c.page, tag, cl);
+              findings.push(finding("error", "BACKREF_NOT_FOUND",
+                `contact -${tag} ที่ ${here} อ้างถึง ${ref} แต่ไม่พบ -${tag} ใน SHEET ${pad2(ref.sheet)}${seen.length ? ` (พบที่ ${seen.map((o) => o.at).join(", ")})` : ""}`,
+                seen.length === 1 ? `แก้ ${ref} เป็น ${seen[0].at}` : `ตรวจสอบตำแหน่งอุปกรณ์ -${tag} หรือแก้ ${ref}`, c.page, c.zone.sheet,
+                [mark(c.page, xb(ref))].concat(seen.map((o) => o.mark))));
             }
           }
         }
@@ -356,7 +488,7 @@
             const mine = cl.filter((o) => o !== c);
             const rowsHere = k.rows.filter((r) => r.xref.sheet === c.zone.sheet);
             const near = rowsHere.find((r) => r.terminals.some((t) => c.terminals.includes(t))) ||
-              rowsHere.find((r) => !mine.some((o) => r.xref.inZones(o.zone.sheet, o.zones)));
+              rowsHere.find((r) => !mine.some((o) => hit(pages[o.page], r.xref, o)));
             const where = `ตารางใต้ coil -${tag} (ที่ ${zs(k.zone)})`;
             const term = c.terminals.length ? ` ${c.terminals.slice().sort().join("-")}` : "";
             const msg = near
@@ -368,6 +500,26 @@
           }
         }
         if (findings.length === before) verified.contactsOk++;
+      }
+    }
+
+    // 2b) devices that name their row in the equipment list ("-K2 /57.D4" under the coil)
+    for (const p of pages) {
+      for (const c of p.devices || []) {
+        const ref = c.backref, target = bySeries(p.index).get(ref.sheet);
+        const occ = occurrences(target, c.tag);
+        verified.contacts++;
+        if (occ.some(([ln, z]) => target.equipmentList && listRow(target, ln) ? inListRow(target, ln, ref) : ref.inZones(target.sheet, z))) { verified.contactsOk++; continue; }
+        const here = zs(c.zone), marks = [mark(c.page, xb(ref))].concat(occ.map(([o]) => mark(target.index, bb(o))));
+        if (!occ.length) {
+          findings.push(finding("warning", "LIST_NOT_FOUND", `-${c.tag} ที่ ${here} อ้างถึงตารางอุปกรณ์ ${ref} แต่ไม่พบชื่อ -${c.tag} ใน SHEET ${pad2(ref.sheet)}`,
+            `ตรวจชื่อ -${c.tag} ในตารางอุปกรณ์ หรือแก้ ${ref}`, c.page, c.zone.sheet, marks));
+          continue;
+        }
+        const ln = occ[0][0], band = listRow(target, ln);
+        const at = band ? `แถว ${bandRows(target, band)}` : zs(target.zoneOf(ln.cx, ln.cy));
+        findings.push(finding("error", "LIST_ZONE", `-${c.tag} ที่ ${here} อ้างถึง ${ref} แต่ในตารางอุปกรณ์ SHEET ${pad2(ref.sheet)} -${c.tag} อยู่ที่ ${at}`,
+          `แก้ ${ref} ให้ชี้ไปที่สัญลักษณ์ในแถวของ -${c.tag} (${at})`, c.page, c.zone.sheet, marks));
       }
     }
 
