@@ -577,7 +577,7 @@
    * label first, then the other poles of the same contact ("1-2 3-4 5-6" side by side), up
    * to the label of the next device.
    */
-  function contactBlades(tagLn, refLn, { slanted, upright }, tagLines) {
+  function contactBlades(tagLn, refLn, { slanted, upright }, tagLines, reach = 6) {
     const H = tagLn.height;
     const x0 = Math.min(tagLn.x0, refLn.x0), x1 = Math.max(tagLn.x1, refLn.x1);
     const y0 = Math.min(tagLn.y0, refLn.y0), y1 = Math.max(tagLn.y1, refLn.y1);
@@ -587,7 +587,8 @@
       if (st.size < 0.8 * H || st.size > 5 * H) continue;
       let d;
       if (cy > y0 - H && cy < y1 + H) {
-        if (cx > x1 - 0.8 * H && cx < x1 + 4 * H) d = Math.max(0, st.x0 - x1) + Math.abs(cy - (y0 + y1) / 2);
+        // (the handle of a switch stands between its name and its first contact)
+        if (cx > x1 - 0.8 * H && cx < x1 + (reach > 6 ? 9 : 4) * H) d = Math.max(0, st.x0 - x1) + Math.abs(cy - (y0 + y1) / 2);
         else if (cx < x0 && cx > x0 - 4 * H) d = 4 * H + x0 - cx;
       }
       if (d === undefined && cx > x0 - H && cx < x1 + 2 * H) {
@@ -609,7 +610,7 @@
     const next = Math.min(...tagLines.map(([, t]) => t).filter((t) => t.rot === 0 && t.x0 > x1 && t.y0 < best.cy + 2 * H && t.y1 > best.cy - 2 * H).map((t) => t.x0));
     const poles = slanted.map((st) => [(st.x0 + st.x1) / 2, (st.y0 + st.y1) / 2, st.size, st])
       .filter(([x, y, size]) => x > best.cx + 0.5 * H && x < next && Math.abs(y - best.cy) < 0.2 * H && Math.abs(size - best.st.size) < 0.15 * size).sort((a, b) => a[0] - b[0]);
-    for (const [x, , , st] of poles) if (x - out[out.length - 1][0] < 6 * H) out.push(onWire(st));
+    for (const [x, , , st] of poles) if (x - out[out.length - 1][0] < reach * H) out.push(onWire(st));
     return out;
   }
 
@@ -804,6 +805,15 @@
 
     const xs = [];
     for (const ln of lines) for (const x of xrefs(ln)) xs.push(x);
+    // the slash of a reference may touch the wire beside it: "22.F5" right under a name
+    const cut = new Set();
+    for (const ln of lines) {
+      const m = ln.rot === 0 && /^(\d{2})\.([A-L])(\d{1,2})$/.exec(compact(ln.text));
+      if (!m) continue;
+      const x = new XRef(parseInt(m[1], 10), m[2], parseInt(m[3], 10), ln, [ln.x0, ln.y0, ln.x1, ln.y1]);
+      cut.add(x);
+      xs.push(x);
+    }
 
     // contact labels: tag with a back-reference right below (or beside) it; a few labels
     // leave out the dash ("51-1" over "/15.E2"), those count only right above a reference
@@ -844,9 +854,22 @@
       if (!best && x.line.rot === 0) best = besideLabel(x, tagLines, lines, bx);
       if (best && !isTableRow(x, lines)) backrefOf.set(x, [best[1], best[2]]);
     }
+    for (let k = xs.length - 1; k >= 0; k--) if (cut.has(xs[k]) && !backrefOf.has(xs[k])) xs.splice(k, 1);
 
     const slanted = geometry.filter((st) => st.pts.length === 2 && st.x1 - st.x0 > 0.12 * st.size && st.y1 - st.y0 > 0.12 * st.size);
-    const blades = { slanted, upright: geometry.filter((st) => st.x1 - st.x0 < 0.15 && st.y1 - st.y0 > 1) };
+    // a blade drawn in one stroke with its wire
+    for (const st of geometry) {
+      const p = st.pts;
+      if (p.length < 3 || p.length > 6 || st.size > 60) continue;
+      for (let k = 0; k + 1 < p.length; k++) {
+        const dx = Math.abs(p[k][0] - p[k + 1][0]), dy = Math.abs(p[k][1] - p[k + 1][1]);
+        // steep like a contact, not the bevelled corner of a wire; the wire goes on from an end
+        const wire = [p[k - 1] && [p[k - 1], p[k]], p[k + 2] && [p[k + 1], p[k + 2]]].some((w) => w && Math.abs(w[0][0] - w[1][0]) < 0.1 && Math.abs(w[0][1] - w[1][1]) > 2);
+        if (dy > 4 && dx > 0.3 * dy && dx < 0.75 * dy && wire) slanted.push(new SC.Stroke([p[k], p[k + 1]]));
+      }
+    }
+    const blades = { slanted, upright: geometry.flatMap((st) => (st.pts.length <= 6 ? st.pts.slice(1).map((q, k) => [st.pts[k], q]) : []))
+      .filter(([a, b]) => Math.abs(a[0] - b[0]) < 0.15 && Math.abs(a[1] - b[1]) > 1).map(([a, b]) => ({ x0: a[0], y0: Math.min(a[1], b[1]), y1: Math.max(a[1], b[1]) })) };
     for (const x of xs) {
       if (!backrefOf.has(x)) continue;
       const [tag, ln] = backrefOf.get(x);
@@ -876,11 +899,27 @@
     const arrows = geometry.filter((st) => st.pts.length >= 4 && st.pts.length <= 5 && st.size > 2 && st.size < 20 &&
       Math.abs(st.pts[0][0] - st.pts[st.pts.length - 1][0]) < 0.05 && Math.abs(st.pts[0][1] - st.pts[st.pts.length - 1][1]) < 0.05 &&
       new Set(st.pts.slice(0, -1).map((p) => `${r1(p[0])},${r1(p[1])}`)).size === 3);
-    const isArrowRef = (x) => {
+    const arrowOf = (x) => {
       const ln = x.line, H = ln.height;
-      if (ln.rot !== 0) return arrows.some((a) => a.x0 < ln.cx && a.x1 > ln.cx && Math.max(a.y0 - ln.y1, ln.y0 - a.y1) > -0.3 * H && Math.max(a.y0 - ln.y1, ln.y0 - a.y1) < 1.5 * H);
-      return arrows.some((a) => a.y0 < ln.cy && a.y1 > ln.cy && ((a.x1 <= ln.x0 + 0.3 * H && ln.x0 - a.x1 < 1.5 * H) || (a.x0 >= ln.x1 - 0.3 * H && a.x0 - ln.x1 < 1.5 * H)));
+      const beside = (gap) => gap > -0.3 * H && gap < 1.5 * H;
+      return arrows.find((a) => (ln.rot !== 0 ? a.x0 < ln.cx && a.x1 > ln.cx && beside(Math.max(a.y0 - ln.y1, ln.y0 - a.y1))
+        : a.y0 < ln.cy && a.y1 > ln.cy && beside(Math.max(a.x0 - ln.x1, ln.x0 - a.x1))));
     };
+    const isArrowRef = (x) => !!arrowOf(x);
+    // wires that go on to another sheet: the arrow, its reference and the name of the wire
+    info.wires = xs.map((x) => [x, arrowOf(x)]).filter(([x, a]) => a && !backrefOf.has(x)).map(([x, a]) => {
+      const H = x.line.height, cx = (a.x0 + a.x1) / 2, cy = (a.y0 + a.y1) / 2;
+      const near = lines.filter((ln) => ln !== x.line && !xrefs(ln).length && /^[A-Z0-9][A-Z0-9+\-._]{0,7}$/.test(compact(ln.text)) && (x.line.rot === 0
+        ? ln.rot === 0 && Math.abs(ln.cy - cy) < 2.2 * H && Math.min(Math.abs(ln.x0 - a.x1), Math.abs(a.x0 - ln.x1)) < 6 * H
+        : Math.abs(ln.cx - cx) < 2.2 * H && Math.min(Math.abs(ln.y0 - a.y1), Math.abs(a.y0 - ln.y1)) < 6 * H));
+      near.sort((p, q) => Math.hypot(p.cx - cx, p.cy - cy) - Math.hypot(q.cx - cx, q.cy - cy));
+      // "P2" is written beside the arrow and again along the wire; "DC+." and "2" are one name
+      const first = near.find((ln) => /[A-Z]/.test(ln.text));
+      let name = first ? first.text.trim().split(/ +/)[0] : "";
+      const rest = name.endsWith(".") && lines.find((ln) => ln !== first && /^\d{1,2}$/.test(compact(ln.text)) && Math.abs(ln.cy - first.cy) < 0.5 * first.height && ln.x0 > first.x1 - 1 && ln.x0 - first.x1 < first.height);
+      if (rest) name += compact(rest.text);
+      return { xref: x, page: info.index, at: [cx, cy], name, box: [Math.min(a.x0, x.line.x0), Math.min(a.y0, x.line.y0), Math.max(a.x1, x.line.x1), Math.max(a.y1, x.line.y1)] };
+    });
     const rows = [];
     for (const x of xs) {
       if (backrefOf.has(x) || isArrowRef(x)) continue;
@@ -930,8 +969,10 @@
       // where a device without a contact table stands: its boxes and its poles
       const cw = info.grid.cols.length > 1 ? Math.abs(info.grid.cols[1][1] - info.grid.cols[0][1]) : info.width;
       for (const [, ln] of coilTags) {
-        if (!ln.boxes.length) continue;
-        ln.points = ln.boxes.flatMap((b) => boxPoints(b, cw)).concat(contactBlades(ln, ln, blades, tagLines));
+        // the contacts of a switch stand far apart, joined by its dashed line
+        const poles = contactBlades(ln, ln, blades, tagLines, 20);
+        if (!ln.boxes.length && poles.length < 2) continue;
+        ln.points = ln.boxes.flatMap((b) => boxPoints(b, cw)).concat(poles);
       }
       for (const table of tables) assignTable(info, table, coilTags, tagLines, bx, blades);
     }
@@ -1215,9 +1256,42 @@
         if (!box) box = [st.x0, st.y0, st.x1, st.y1];
         else { box[0] = Math.min(box[0], st.x0); box[1] = Math.min(box[1], st.y0); box[2] = Math.max(box[2], st.x1); box[3] = Math.max(box[3], st.y1); }
       }
-      if (box) out.push({ top, bottom, box });
+      if (box) out.push({ top, bottom, box, rows: listRows(lines, names) });
     }
     return out;
+  }
+
+  /**
+   * The rows of an item: {line, names, cells}.  A cell is a position given for the device,
+   * "21/F2" (also "24.D4", and "20/F2-F6" for a device over several zones).
+   */
+  function listRows(lines, nameLines) {
+    const all = namesOf(nameLines.concat(lines.filter((ln) => ln.rot === 0 && nameLines.some((n) => Math.abs(n.cy - ln.cy) < 0.6 * n.height && ln.x0 > n.x1 - n.height && ln.x0 - n.x1 < 1.5 * n.height))));
+    const rows = [];
+    for (const line of nameLines) {
+      const names = [...all].filter(([, ls]) => ls.includes(line)).map(([n]) => n);
+      const cells = [];
+      for (const ln of lines) {
+        if (ln.rot !== 0 || ln.x0 < line.x1 || Math.abs(ln.cy - line.cy) > 0.6 * line.height) continue;
+        // neighbouring cells may have been read as one line: "26/C7 28/D2 29/D3"
+        const CELL = /(?<![\d/])(\d{1,3})[/.]([A-L])(\d{1,2})(?:-([A-L])?(\d{1,2}))?(?![\d/])/g;
+        for (let m = CELL.exec(ln.text); m; m = CELL.exec(ln.text)) {
+          const w = (ln.x1 - ln.x0) / ln.text.length;
+          const bbox = ln.glyphs.length ? ln.charBox(m.index, m.index + m[0].length) : [ln.x0 + w * m.index, ln.y0, ln.x0 + w * (m.index + m[0].length), ln.y1];
+          const cell = { sheet: parseInt(m[1], 10), row: m[2], col: parseInt(m[3], 10), bbox };
+          // one digit: the other one touches the rule of the table and was not read
+          cell.partial = m[1].length < 2;
+          cell.toCol = m[5] && (!m[4] || m[4] === m[2]) ? parseInt(m[5], 10) : cell.col;
+          cells.push(cell);
+        }
+      }
+      cells.sort((a, b) => a.bbox[0] - b.bbox[0]);
+      // text with digits that makes no position: a contact of this row may not have been read
+      const whole = !lines.some((ln) => ln.rot === 0 && ln.x0 >= line.x1 && Math.abs(ln.cy - line.cy) <= 0.6 * line.height && /^[\d/.A-L ]*\d[\d/.A-L ]*$/.test(ln.text) &&
+        ln.text.trim().split(/ +/).some((t) => !/^\d{2,3}[/.][A-L]\d{1,2}$|^\d{2,3}$/.test(t)));
+      if (names.length) rows.push({ line, names, cells, whole });
+    }
+    return rows;
   }
 
   /** The names an equipment list shows, each with the lines it stands in. */
@@ -1315,7 +1389,7 @@
       drawn, items, names, legend, index, width: w, height: h, sheet, series, kind, grid, lines, equipmentList, hrules,
       // our own title block (vendor drawings bound into the set have their own numbering)
       titled: lines.some((ln) => isDwgLabel(ln, h)),
-      coils: [], contacts: [], devices: [], link: null, bomRows: [], tags: new Map(), tokens: new Map(), looseXrefs: [], orphanTables: [],
+      coils: [], contacts: [], devices: [], link: null, bomRows: [], tags: new Map(), tokens: new Map(), looseXrefs: [], orphanTables: [], wires: [],
       zoneOf(x, y) {
         const z = grid.zone(x, y);
         return z ? { sheet: this.sheet, row: z[0], col: z[1] } : null;

@@ -56,6 +56,7 @@ export function build() {
   // 8. wires leaving the sheet are not contact references (PP1005B "DC+.2 > /18.A1")
   s5.arrow(1120, 100, "/06.A1");
   s5.arrow(40, 300, "/04.D6", { left: true });
+  expect("WIRE_SHEET_MISSING", "/04.D6"); // and there is no sheet 04
   s5.dashed(1090, 60, 1090, 700); // a dashed frame line passing by
   s6.arrow(40, 100, "/05.A10", { left: true });
 
@@ -183,11 +184,15 @@ export function build() {
   m59.text(500, 62, "DESTINATION", 7); m59.text(820, 62, "POSITION IN SCHEMATIC", 7);
   for (const x of [80, 495, 600, 1050, 1110]) m59.line([x, 80], [x, 680]);
   // six items, each with its symbol over two zones and the names of its devices under it
+  // (the positions in the rows: K4 names a wrong zone, Q1 a wrong sheet)
+  const AT = { K1: "20/C2", K2: "20/C4", K3: "20/C6", K4: "20/D5", KT1: "20/F6", Q1: "26/F2", "LL1-LL3": "20/F4", K5: "20/F8" };
+  expect("LIST_POSITION", "-K4", "20/D5", "แก้ 20/D5 เป็น 20/C8");
+  expect("LIST_POSITION", "-Q1", "26/F2", "แก้ 26/F2 เป็น 20/F2");
   const items = [["K1", "K2", "K3"], ["K4"], ["KT1"], ["Q1"], ["LL1-LL3"], ["K5"]].map((names, k) => {
     const top = 80 + 100 * k;
     m59.line([80, top], [1110, top]);
     for (let j = 0; j <= names.length; j++) m59.line([495, top + 96 - 11 * j], [1110, top + 96 - 11 * j]);
-    names.forEach((n, j) => { m59.text(505, top + 87 - 11 * j, `-${n}`, 5.6); m59.text(680, top + 87 - 11 * j, "20/C2", 5.6); });
+    names.forEach((n, j) => { m59.text(505, top + 87 - 11 * j, `-${n}`, 5.6); m59.text(680, top + 87 - 11 * j, AT[n], 5.6); if (n === "K1") m59.text(760, top + 87, "21/C2", 5.6); });
     const y = top + 32;
     m59.rect(690, y - 10, 730, y + 10).dashed(730, y, 890, y).line([850, y - 14], [860, y + 14]).rect(870, y - 12, 890, y + 12);
     return [790, y];
@@ -227,6 +232,14 @@ export function build() {
     m21.text(a - 5, y - 4.5, "-LK1", 9, { align: "right" }); m21.line([a, t], [a, u], [b, u]).line([b, t], [a, t]).line([b, u], [b, t]).line([x, u], [x, t]);
     m21.tableRow(x - 10, y + 46, "4", "3", "/20.D5"); }
   m20.contact("LK1", "D5", "/21.G5", ["4", "3"]);
+
+  // 29. wires from sheet to sheet: one pair right, one arrow names the wrong zone of the
+  //     other end, one ends on a sheet with no arrow back (PP1043A "P2 > /24.D10")
+  m20.arrow(1100, 400, "/21.F1", { name: "P1" });
+  m21.arrow(70, 520, "/20.E10", { name: "P1", left: true });
+  m20.arrow(1100, 640, "/21.C1", { name: "N1" });
+  m21.arrow(70, 640, "/20.G10", { name: "N1", left: true });
+  expect("WIRE_ZONE", "N1", "/21.C1", "แก้ /21.C1 เป็น /21.G1");
 
   return { sheets: [m20, m21, m59, t5, t6, s5, s6, s7, s8, s50, s51, c40, c41, c56], expected, zones };
 }

@@ -230,7 +230,7 @@
 
   function check(pages, opts = {}) {
     let findings = [];
-    const verified = { rows: 0, rowsOk: 0, contacts: 0, contactsOk: 0 };
+    const verified = { rows: 0, rowsOk: 0, contacts: 0, contactsOk: 0, cells: 0, cellsOk: 0, wires: 0, wiresOk: 0 };
     // sheet numbers restart in every drawing series, so a cross-reference is resolved
     // inside the series of the page it is written on
     inferSeries(pages);
@@ -255,7 +255,7 @@
         ...p.devices.map((c) => c.backref), ...p.orphanTables.flatMap((t) => t.map((r) => r.xref)), ...p.looseXrefs];
       if (refs.length < 4 || refs.some((x) => bySeries(p.index).get(x.sheet))) continue;
       foreign.push([p, refs]);
-      p.coils = []; p.contacts = []; p.devices = []; p.orphanTables = []; p.looseXrefs = [];
+      p.coils = []; p.contacts = []; p.devices = []; p.orphanTables = []; p.looseXrefs = []; p.wires = [];
     }
     if (foreign.length) {
       const nums = foreign.map(([p]) => (p.sheet !== null ? `SHEET ${pad2(p.sheet)}` : `หน้า ${p.index + 1}`));
@@ -369,6 +369,172 @@
         f.message = `${list6}${who.length === 1 ? ` ที่ ${here}` : ""} อ้างถึง ${ref} แต่${isFrame ? `กรอบรูป Symbol ใน SHEET ${pad2(sheet)} มีจุดกึ่งกลางอยู่ที่` : `ในตารางอุปกรณ์ SHEET ${pad2(sheet)} อยู่ที่`} ${at}${near ? ` (${ref} เป็นเพียงบางส่วนของรูป)` : ""}`;
         f.fix = `แก้ ${ref} เป็น ${at}`;
         f.marks.push(...(frame ? [frame] : names));
+      }
+      return out;
+    }
+
+    /**
+     * The positions in the rows of the part list ("-K9  SHEET 21/F8  26/C8"): each must be a
+     * place where the device or one of its contacts is drawn, and every contact drawn must
+     * be among them.  Mistakes of one row are one finding.
+     */
+    function listPositions() {
+      const out = [];
+      for (const p of pages) {
+        if (!p.equipmentList || p.series === null) continue;
+        const nearCells = [];
+        for (const item of p.items) {
+          const full = item.rows.some((r) => r.cells.length > 1); // the item lists its contacts too
+          for (const row of item.rows) {
+            if (!row.cells.length) continue;
+            const places = row.names.flatMap((n) => drawnPlaces(p.index, n));
+            // terminal strips are drawn as rows of terminals, not as one symbol
+            if (!places.length && row.names.every((n) => /^X/.test(n))) continue;
+            const named = new Set(), wrong = [];
+            for (const cell of row.cells) {
+              if (cell.partial) continue; // not read completely
+              verified.cells++;
+              const target = bySeries(p.index).get(cell.sheet);
+              const there = target ? places.filter((d) => d.page === target.index) : [];
+              const best = there.map((d) => [cellFit(target, cell, d), d]).sort((a, b) => b[0] - a[0])[0];
+              if (best && best[0] > 0) for (const d of there) if (cellFit(target, cell, d) === best[0]) named.add(d);
+              if (best && best[0] === 2) verified.cellsOk++;
+              else if (best && best[0] === 1) nearCells.push([row, cell, best[1]]);
+              else wrong.push([cell, target]);
+            }
+            // a wrong cell means one of the places no cell names: on its sheet first, the nearest
+            let free = places.filter((d) => !named.has(d) && !row.cells.some((c) => c.partial && d.zone.sheet % 10 === c.sheet));
+            const pairs = [];
+            for (const [cell, target] of wrong) {
+              // the parts of a switch or a protection relay share one name: more positions on a
+              // sheet than names there cannot be told right or wrong
+              const onSheet = target ? places.filter((d) => d.page === target.index) : [];
+              if (onSheet.length && onSheet.every((d) => named.has(d) && !d.contact)) { verified.cells--; continue; }
+              const far = (d) => (target && d.page === target.index ? 0 : d.zone.sheet % 10 === cell.sheet % 10 ? 50 : 100) +
+                Math.abs(d.zone.col - cell.col) + Math.abs(d.zone.row.charCodeAt(0) - cell.row.charCodeAt(0));
+              free.sort((a, b) => far(a) - far(b));
+              const usable = (d) => d && (d.sure || (target && d.page === target.index));
+              // several cells may stand for one contact (its poles)
+              const twin = pairs.find((q) => q.text === cellText(cell));
+              const d = twin ? twin.d : usable(free[0]) ? free[0] : null;
+              if (d) free = free.filter((o) => o !== d);
+              pairs.push({ cell, text: cellText(cell), d });
+            }
+            const who = row.names.slice(0, 3).map((n) => `-${n}`).join(", ");
+            if (pairs.length) {
+              const uniq = pairs.filter((q, k) => pairs.findIndex((o) => o.text === q.text) === k);
+              const known = uniq.filter((q) => q.d);
+              const spot = (d) => place(pages[d.page], { zone: d.zone, anchor: d.points ? d.points[0].slice(0, 2) : [d.line.cx, d.line.cy], points: d.points || [] }).replace(/\/(\d+)\./g, "$1/");
+              // several wrong positions on one sheet: which belongs to which contact is for the
+              // reader to see from the terminals over the columns
+              const sheets = new Map();
+              for (const q of known) { const k = `${q.cell.sheet}|${q.d.zone.sheet}`; sheets.set(k, (sheets.get(k) || []).concat(q)); }
+              const said = [...sheets.values()].map((g) => (g.length > 1
+                ? { text: `ระบุ ${g.map((q) => q.text).join(", ")} แต่วาดอยู่ที่ ${[...new Set(g.map((q) => cellText(q.d.zone)))].sort().join(", ")}`, fix: `แก้ ${g.map((q) => q.text).join(", ")} ให้ตรงกับ ${[...new Set(g.map((q) => cellText(q.d.zone)))].sort().join(", ")} (ดูเลขขั้วเหนือแต่ละคอลัมน์)` }
+                : { text: `ระบุ ${g[0].text} แต่วาดอยู่ที่ ${cellText(g[0].d.zone)}`, fix: `แก้ ${g[0].text} เป็น ${spot(g[0].d)}` }))
+                .concat(uniq.filter((q) => !q.d).map((q) => ({ text: `ระบุ ${q.text} แต่ไม่พบ ${who} ที่นั่น`, fix: "" })));
+              out.push(finding("error", "LIST_POSITION",
+                `Part List ${who}: ${said.map((q) => q.text).join("; ")}`,
+                said.map((q) => q.fix).filter(Boolean).join(", ") || `ตรวจช่องตำแหน่งของ ${who} ใน Part List`,
+                p.index, p.sheet, pairs.map((q) => mark(p.index, q.cell.bbox)).concat(known.map((q) => mark(q.d.page, bb(q.d.line))))));
+            }
+            const missing = full && row.whole && row.names.length === 1 ? free.filter((d) => d.sure && !pairs.some((q) => q.d && cellText(q.d.zone) === cellText(d.zone))) : [];
+            if (missing.length) {
+              const at = [...new Set(missing.map((d) => cellText(d.zone)))];
+              out.push(finding("warning", "LIST_POSITION_MISSING", `Part List ${who}: ไม่มีตำแหน่ง ${at.slice(0, 6).join(", ")}${at.length > 6 ? " ..." : ""} ทั้งที่มี ${who} วาดอยู่`,
+                `เพิ่ม ${at.slice(0, 6).join(", ")} ในแถวของ ${who}`, p.index, p.sheet, [mark(p.index, bb(row.line))].concat(missing.map((d) => mark(d.page, bb(d.line))))));
+            }
+          }
+        }
+        if (nearCells.length) {
+          const text = nearCells.map(([row, cell, d]) => `-${row.names[0]} ${cellText(cell)} (วาดที่ ${d.zone.row}${d.zone.col})`);
+          out.push(finding("warning", "LIST_POSITION_NEAR", `Part List SHEET ${pad2(p.sheet)}: ${text.length} ช่องคลาดไปช่องติดกัน: ${text.slice(0, 8).join(", ")}${text.length > 8 ? ` และอีก ${text.length - 8} ช่อง` : ""}`,
+            "สัญลักษณ์อยู่ใกล้เส้นแบ่งช่อง ดูด้วยตาว่าควรใช้ช่องใด", p.index, p.sheet, nearCells.map(([, cell]) => mark(p.index, cell.bbox))));
+        }
+      }
+      return out;
+    }
+
+    const cellText = (z) => `${pad2(z.sheet)}/${z.row}${z.col}`;
+
+    /** Everywhere a device is drawn: its contacts, its coil, and names without a reference. */
+    function drawnPlaces(page, tag) {
+      const out = [];
+      for (const q of pages) {
+        if (q.series !== pages[page].series || q.sheet === null || q.kind !== "schematic" || isList(q)) continue;
+        const seen = new Set();
+        for (const [list, contact] of [[q.contacts, true], [q.coils, false], [q.devices, false]]) for (const c of list) {
+          if (c.tag !== tag || seen.has(c.line)) continue;
+          seen.add(c.line);
+          const points = c.line.points ? c.points.concat(c.line.points) : c.points;
+          // a relay outline over several zones is found all over its frame
+          const more = contact || points.length < 5 || !c.line.boxes.some((b) => b[2] - b[0] > q.width / 5) ? null : occurrences(q, tag).find(([ln]) => ln === c.line);
+          out.push({ page: q.index, line: c.line, zone: c.zone, zones: more ? new Set([...c.zones, ...more[1]]) : c.zones, points, sure: true, contact });
+        }
+        for (const [ln, zones] of occurrences(q, tag)) {
+          if (seen.has(ln)) continue;
+          const at = ln.points ? ln.points[0] : [ln.cx, ln.cy];
+          out.push({ page: q.index, line: ln, zone: q.zoneOf(at[0], at[1]), zones, points: ln.points, sure: false });
+        }
+      }
+      return out;
+    }
+
+    /** 2, 1, 0 as `hit`; a cell may span several zones ("20/F2-F6"). */
+    function cellFit(target, cell, d) {
+      let best = 0;
+      for (let col = Math.min(cell.col, cell.toCol); col <= Math.max(cell.col, cell.toCol); col++) {
+        const ref = { row: cell.row, col }, key = SC.zkey(cell.row, col);
+        const f = d.points ? SC.fit(target, ref, d.points) : 0;
+        best = Math.max(best, f === 2 ? 2 : d.zones.has(key) ? (d.sure || d.points ? 1 : 2) : 0);
+      }
+      return best;
+    }
+
+    /**
+     * Wires that go on to another sheet: "P1 > /18.C1" on sheet 17 needs an arrow in C1 of
+     * sheet 18 that points back to sheet 17.
+     */
+    function wireEnds() {
+      const out = [], groups = new Map();
+      const near = (page, ref, w) => {
+        const r = page.grid.rect(ref.row, ref.col, page.width, page.height);
+        if (!r) return Infinity;
+        const off = (a0, a1, lo, hi) => Math.max(0, lo - a1, a0 - hi) / (hi - lo);
+        return Math.max(off(w.at[0], w.at[0], r[0], r[2]), off(w.at[1], w.at[1], r[1], r[3]));
+      };
+      for (const p of pages) {
+        if (p.series === null || p.sheet === null || p.legend || isList(p)) continue;
+        for (const w of p.wires) {
+          const ref = w.xref, target = bySeries(p.index).get(ref.sheet);
+          if (target && (target.kind !== "schematic" || isList(target))) continue;
+          verified.wires++;
+          const back = target ? target.wires.filter((v) => v !== w && v.xref.sheet === p.sheet) : [];
+          const d = back.map((v) => near(target, ref, v));
+          if (back.length && Math.min(...d) <= 0.1) { verified.wiresOk++; continue; }
+          const here = zs(p.zoneOf(w.at[0], w.at[1]));
+          // its other end: the arrow with the same wire name, else the nearest one
+          const same = back.filter((v) => v.name && v.name === w.name);
+          const pool = same.length ? same : back;
+          // of several, the one that points at this arrow, then the one nearest to the zone named
+          const mate = pool.slice().sort((a, b) => near(p, a.xref, w) - near(p, b.xref, w) || near(target, ref, a) - near(target, ref, b))[0];
+          const at = mate ? target.zoneOf(mate.at[0], mate.at[1]) : null;
+          const close = mate && near(target, ref, mate) <= 0.35;
+          const code = !target ? "WIRE_SHEET_MISSING" : !mate ? "WIRE_NO_RETURN" : close ? "WIRE_NEAR" : "WIRE_ZONE";
+          const key = `${p.index}|${code}|${ref}|${zs(at)}`;
+          const g = groups.get(key);
+          const marks = [mark(p.index, w.box.map((v, k) => v + (k < 2 ? -1 : 1)))].concat(mate ? [mark(target.index, mate.box)] : []);
+          if (g) { if (w.name && !g.names.includes(w.name)) g.names.push(w.name); g.f.marks.push(...marks); continue; }
+          const f = finding(code === "WIRE_ZONE" || code === "WIRE_SHEET_MISSING" ? "error" : "warning", code, "", "", p.index, p.sheet, marks);
+          groups.set(key, { f, names: w.name ? [w.name] : [], ref, at, here, code, p });
+          out.push(f);
+        }
+      }
+      for (const { f, names, ref, at, here, code, p } of groups.values()) {
+        const who = `สาย ${names.length ? names.join(", ") + " " : ""}ที่ ${here}`;
+        if (code === "WIRE_SHEET_MISSING") { f.message = `${who} ไปต่อที่ ${ref} แต่ไม่มี SHEET ${pad2(ref.sheet)} ในชุดแบบ`; f.fix = `ตรวจสอบเลข SHEET ใน ${ref}`; }
+        else if (code === "WIRE_NO_RETURN") { f.message = `${who} ไปต่อที่ ${ref} แต่ใน SHEET ${pad2(ref.sheet)} ไม่มีลูกศรที่ชี้กลับมา SHEET ${pad2(p.sheet)}`; f.fix = `ตรวจว่าสายนี้ต่อไปแผ่นใด แล้วแก้ ${ref} หรือเลขที่ปลายทาง`; }
+        else { f.message = `${who} ไปต่อที่ ${ref} แต่ปลายสายที่ชี้กลับมาอยู่ที่ ${zs(at)}${code === "WIRE_NEAR" ? " ใกล้เส้นแบ่งช่อง" : ""}`; f.fix = code === "WIRE_NEAR" ? `ดูด้วยตาว่าควรเป็น ${ref} หรือ ${zs(at)}` : `แก้ ${ref} เป็น ${zs(at)}`; }
       }
       return out;
     }
@@ -608,6 +774,10 @@
     // 2b) devices that name their place in the equipment list ("-K2 /57.D4" under the coil)
     findings.push(...listFindings());
 
+    // 2c) the positions the part list gives for each device; 2d) wires to other sheets
+    findings.push(...listPositions());
+    findings.push(...wireEnds());
+
     // 3) BOM (only on request): every designation must appear on (at least one of) the sheets of each SHEET
     //    cell of its row, and every listed sheet must show at least one of the row's devices
     const bomTags = new Set();
@@ -694,6 +864,10 @@
       table_rows_ok: verified.rowsOk,
       contacts_checked: verified.contacts,
       contacts_ok: verified.contactsOk,
+      list_cells_checked: verified.cells,
+      list_cells_ok: verified.cellsOk,
+      wires_checked: verified.wires,
+      wires_ok: verified.wiresOk,
       errors: findings.filter((f) => f.severity === "error").length,
       warnings: findings.filter((f) => f.severity === "warning").length,
     };

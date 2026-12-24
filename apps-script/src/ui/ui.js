@@ -16,6 +16,13 @@
     LIST_ZONE: "ตำแหน่งรูป Symbol ใน Part List ไม่ตรง",
     LIST_CENTRE: "ไม่ตรงจุดกึ่งกลางรูป Symbol ใน Part List",
     LIST_NOT_FOUND: "ไม่พบชื่อในตารางอุปกรณ์ที่อ้างถึง",
+    LIST_POSITION: "ตำแหน่งในแถวของ Part List ไม่ตรงกับที่วาด",
+    LIST_POSITION_MISSING: "contact ไม่มีตำแหน่งใน Part List",
+    LIST_POSITION_NEAR: "ตำแหน่งใน Part List คลาดไปช่องติดกัน",
+    WIRE_ZONE: "ปลายสายข้ามแผ่นไม่ตรงช่อง",
+    WIRE_NO_RETURN: "ปลายสายข้ามแผ่นไม่ชี้กลับมา",
+    WIRE_SHEET_MISSING: "สายไปต่อที่ SHEET ที่ไม่มี",
+    WIRE_NEAR: "ปลายสายข้ามแผ่นใกล้เส้นแบ่งช่อง",
     NEAR_ZONE: "ใกล้เส้นแบ่งช่อง ควรดูด้วยตา",
     REF_UNCHECKED: "เลขอ้างอิงที่ยังไม่ได้ตรวจ",
     PAGE_UNCHECKED: "แผ่นที่ไม่ได้ตรวจ",
@@ -30,9 +37,13 @@
     { id: "coil", short: "ตาราง coil", label: "ตาราง contact ใต้ coil",
       codes: ["COIL_TABLE_ZONE", "COIL_TABLE_MISSING", "XREF_SHEET_MISSING", "TABLE_NO_COIL"] },
     { id: "contact", short: "contact → coil", label: "ตำแหน่ง coil ที่ contact อ้างถึง",
-      codes: ["BACKREF_ZONE", "BACKREF_NOT_FOUND", "BACKREF_SHEET_MISSING", "CONTACT_NOT_LISTED", "LIST_ZONE", "LIST_NOT_FOUND"] },
+      codes: ["BACKREF_ZONE", "BACKREF_NOT_FOUND", "BACKREF_SHEET_MISSING", "CONTACT_NOT_LISTED"] },
+    { id: "list", short: "Part List", label: "ตำแหน่งใน Part List",
+      codes: ["LIST_ZONE", "LIST_NOT_FOUND", "LIST_POSITION", "LIST_POSITION_MISSING"] },
+    { id: "wire", short: "สายข้ามแผ่น", label: "ลูกศรสายไฟไปแผ่นอื่น",
+      codes: ["WIRE_ZONE", "WIRE_NO_RETURN", "WIRE_SHEET_MISSING"] },
     { id: "eye", short: "ควรดูด้วยตา", label: "จุดที่ควรดูด้วยตา",
-      codes: ["NEAR_ZONE", "LIST_CENTRE", "REF_UNCHECKED", "PAGE_UNCHECKED"] },
+      codes: ["NEAR_ZONE", "LIST_CENTRE", "LIST_POSITION_NEAR", "WIRE_NEAR", "REF_UNCHECKED", "PAGE_UNCHECKED"] },
     { id: "bom", short: "BOM", label: "Bill of Material",
       codes: ["BOM_NOT_ON_SHEET", "BOM_NOT_FOUND", "BOM_SHEET_MISSING", "BOM_SHEET_UNUSED", "BOM_SYMBOL_MISMATCH", "NOT_IN_BOM"] },
   ];
@@ -293,6 +304,8 @@
       <div class="verified">
         <div><b>${s.table_rows_ok}</b> / ${s.table_rows_checked} <span>แถวในตารางใต้ coil ตรงกับตำแหน่ง contact (${pct(s.table_rows_ok, s.table_rows_checked)}%)</span></div>
         <div><b>${s.contacts_ok}</b> / ${s.contacts_checked} <span>contact ระบุตำแหน่ง coil ถูกต้อง (${pct(s.contacts_ok, s.contacts_checked)}%)</span></div>
+        ${s.list_cells_checked ? `<div><b>${s.list_cells_ok}</b> / ${s.list_cells_checked} <span>ตำแหน่งใน Part List ตรงกับที่วาด (${pct(s.list_cells_ok, s.list_cells_checked)}%)</span></div>` : ""}
+        ${s.wires_checked ? `<div><b>${s.wires_ok}</b> / ${s.wires_checked} <span>สายข้ามแผ่นชี้หากันถูกช่อง (${pct(s.wires_ok, s.wires_checked)}%)</span></div>` : ""}
       </div>
       <p class="stat-line"><b>${s.pages}</b> หน้า · <b>${s.coils}</b> coil ที่มีตาราง contact${s.bom_checked ? ` · <b>${s.bom_designations}</b> อุปกรณ์ใน BOM` : " · ไม่ได้ตรวจ BOM"} · ${r.elapsed} วินาที</p>`;
   }
