@@ -1308,7 +1308,7 @@
     // ... and the "41/D1" positions in the row of a device
     if (equipmentList) for (const ln of lines) if (/^\d{1,3}\/[A-L]\d{1,2}$/.test(compact(ln.text))) drawn.push([ln.cx, ln.cy]);
     // the page that explains the drawing symbols has examples of references, not real ones
-    const legend = /POSITIONOFCOIL|LEADWIRENO/.test(up.replace(/[^A-Z]/g, ""));
+    const legend = up.replace(/[^A-Z]/g, "").includes("DESCRIPTIONINTHESCHEMATIC");
     const items = equipmentList ? listItems(strokes, lines, hrules, w, h) : [];
     const names = equipmentList ? namesOf(lines) : new Map();
     const info = {
